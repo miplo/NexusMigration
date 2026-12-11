@@ -110,5 +110,14 @@
   },
   "common": {
     "loading": "Chargement…"
+  },
+  "pagination": {
+    "rowsPerPage": "Lignes par page",
+    "showing": "Affichage {{from}}–{{to}} sur {{total}}",
+    "page": "Page {{current}} / {{total}}",
+    "first": "Première",
+    "previous": "Précédente",
+    "next": "Suivante",
+    "last": "Dernière"
   }
 }
