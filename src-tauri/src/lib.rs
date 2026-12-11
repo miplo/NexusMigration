@@ -1,0 +1,451 @@
+mod db;
+mod sharepoint_audit;
+mod smb_scanner;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use chrono::Utc;
+use rusqlite::Connection;
+use serde::Serialize;
+use tauri::{Emitter, Manager, State};
+use tokio::sync::mpsc;
+
+use db::{
+    AuditIssue as DbAuditIssue, AuditIssueType as DbAuditIssueType,
+    AuditStatus as DbAuditStatus, IssueSeverity as DbIssueSeverity, ScannedFile, Session,
+    SessionStatus,
+};
+use sharepoint_audit::{AuditConfig, ComplianceStatus};
+use smb_scanner::{ScanOptions, ScanProgress, ScannedItem, SmbScanner};
+
+/// Nom du fichier SQLite créé dans `app_data_dir()`.
+const DB_FILE_NAME: &str = "nexus_migrate.db";
+/// Taille des lots insérés en base (transaction) et capacité des canaux de streaming.
+const BATCH_SIZE: usize = 100;
+/// Événement Tauri émis vers la fenêtre pendant un scan.
+const SCAN_PROGRESS_EVENT: &str = "scan-progress";
+
+/// État applicatif partagé via `tauri::State` :
+/// connexion SQLite unique (protégée par `Mutex`, `rusqlite::Connection` n'est pas `Sync`)
+/// et drapeau d'annulation du scan en cours.
+pub struct AppState {
+    db: Mutex<Connection>,
+    cancel_scan: Mutex<Arc<AtomicBool>>,
+}
+
+impl AppState {
+    fn new(conn: Connection) -> Self {
+        Self {
+            db: Mutex::new(conn),
+            cancel_scan: Mutex::new(Arc::new(AtomicBool::new(false))),
+        }
+    }
+
+    /// Clone du `Arc<AtomicBool>` d'annulation (à passer au scanner).
+    fn cancel_flag(&self) -> Result<Arc<AtomicBool>, String> {
+        self.cancel_scan
+            .lock()
+            .map(|flag| Arc::clone(&flag))
+            .map_err(|e| format!("Verrou d'annulation empoisonné : {e}"))
+    }
+}
+
+/// Payload de l'événement `"scan-progress"` émis vers le frontend.
+#[derive(Debug, Clone, Serialize)]
+pub struct ScanProgressPayload {
+    pub session_id: i64,
+    pub current_path: String,
+    pub files_scanned: u64,
+    pub dirs_scanned: u64,
+    pub total_size_bytes: u64,
+    pub errors: u64,
+    pub issues_found: u64,
+    pub finished: bool,
+}
+
+fn map_compliance_status(status: ComplianceStatus) -> DbAuditStatus {
+    match status {
+        ComplianceStatus::Ready => DbAuditStatus::Ready,
+        ComplianceStatus::NameCorrected => DbAuditStatus::NameFixed,
+        ComplianceStatus::PathTooLong => DbAuditStatus::PathTooLong,
+        ComplianceStatus::Blocked => DbAuditStatus::Blocked,
+        ComplianceStatus::Excluded => DbAuditStatus::Excluded,
+        ComplianceStatus::EmptyFile => DbAuditStatus::EmptyFile,
+        ComplianceStatus::ReservedName => DbAuditStatus::ReservedName,
+        ComplianceStatus::InvalidChars => DbAuditStatus::InvalidChars,
+    }
+}
+
+fn map_issue_type(issue_type: sharepoint_audit::AuditIssueType) -> DbAuditIssueType {
+    match issue_type {
+        sharepoint_audit::AuditIssueType::PathTooLong => DbAuditIssueType::PathTooLong,
+        sharepoint_audit::AuditIssueType::InvalidChars => DbAuditIssueType::InvalidChars,
+        sharepoint_audit::AuditIssueType::ReservedName => DbAuditIssueType::ReservedName,
+        sharepoint_audit::AuditIssueType::LeadingSpaces
+        | sharepoint_audit::AuditIssueType::TrailingSpaces => {
+            DbAuditIssueType::LeadingTrailingSpaces
+        }
+        sharepoint_audit::AuditIssueType::TrailingDots => DbAuditIssueType::TrailingDots,
+        sharepoint_audit::AuditIssueType::EmptyFile => DbAuditIssueType::EmptyFile,
+        sharepoint_audit::AuditIssueType::MaxSizeExceeded => DbAuditIssueType::MaxSizeExceeded,
+        sharepoint_audit::AuditIssueType::InvalidExtension => {
+            DbAuditIssueType::InvalidExtension
+        }
+    }
+}
+
+fn map_issue_severity(severity: sharepoint_audit::IssueSeverity) -> DbIssueSeverity {
+    match severity {
+        sharepoint_audit::IssueSeverity::Info => DbIssueSeverity::Info,
+        sharepoint_audit::IssueSeverity::Warning => DbIssueSeverity::Warning,
+        sharepoint_audit::IssueSeverity::Error => DbIssueSeverity::Error,
+        sharepoint_audit::IssueSeverity::Critical => DbIssueSeverity::Critical,
+    }
+}
+
+/// Attributs simplifiés : `ScannedItem` ne expose que répertoire / caché / lecture seule.
+fn file_attributes(item: &ScannedItem) -> db::FileAttributes {
+    if item.is_dir {
+        db::FileAttributes::Directory
+    } else if item.is_readonly {
+        db::FileAttributes::ReadOnly
+    } else if item.is_hidden {
+        db::FileAttributes::Hidden
+    } else {
+        db::FileAttributes::None
+    }
+}
+
+fn to_scanned_file(item: &ScannedItem, session_id: i64) -> ScannedFile {
+    ScannedFile {
+        id: 0,
+        session_id,
+        relative_path: item.relative_path.clone(),
+        name: item.name.clone(),
+        extension: item.extension.clone(),
+        size_bytes: i64::try_from(item.size_bytes).unwrap_or(i64::MAX),
+        created_at: item.created_at.unwrap_or_else(Utc::now),
+        modified_at: item.modified_at.unwrap_or_else(Utc::now),
+        accessed_at: item.accessed_at,
+        attributes: file_attributes(item),
+        audit_status: None,
+        audit_details: None,
+        proposed_name: None,
+        proposed_path: None,
+    }
+}
+
+/// Insère un lot d'éléments en base, dans une seule transaction :
+/// `ScannedFile` + statut d'audit (`update_file_audit_status`) + `AuditIssue`(s)
+/// issus de `sharepoint_audit::check_file`.
+///
+/// Retourne le nombre d'anomalies d'audit insérées dans le lot.
+/// Un échec d'audit unitaire ne fait pas échouer le lot : le fichier est inséré
+/// avec un statut `Blocked` et le détail de l'erreur.
+fn flush_batch(
+    db: &Mutex<Connection>,
+    session_id: i64,
+    audit_config: &AuditConfig,
+    batch: &[ScannedItem],
+) -> Result<u64, String> {
+    let mut conn = db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("Échec démarrage transaction : {e}"))?;
+    let mut issues_found: u64 = 0;
+    for item in batch {
+        // `check_file` est synchrone et sans I/O : sûr sous le verrou DB (lot borné).
+        let audit = sharepoint_audit::check_file(&item.path, audit_config);
+        let (audited, audit_error) = match audit {
+            Ok(result) => (Some(result), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        let file = to_scanned_file(item, session_id);
+        let file_id = db::insert_scanned_file(&tx, &file)
+            .map_err(|e| format!("Échec insertion {} : {e}", item.relative_path))?;
+        let (status, details, proposed) = match &audited {
+            Some(result) => (
+                map_compliance_status(result.status),
+                None,
+                result.suggested_name.as_deref(),
+            ),
+            None => (DbAuditStatus::Blocked, audit_error.as_deref(), None),
+        };
+        db::update_file_audit_status(&tx, file_id, status, details, proposed, None)
+            .map_err(|e| format!("Échec statut audit {} : {e}", item.relative_path))?;
+        let Some(audit) = audited else { continue };
+        for issue in &audit.issues {
+            let db_issue = DbAuditIssue {
+                id: 0,
+                file_id,
+                session_id,
+                issue_type: map_issue_type(issue.issue_type),
+                severity: map_issue_severity(issue.severity),
+                message: issue.message.clone(),
+                suggested_fix: issue.suggestion.clone(),
+                created_at: Utc::now(),
+            };
+            db::insert_audit_issue(&tx, &db_issue)
+                .map_err(|e| format!("Échec insertion anomalie {} : {e}", item.relative_path))?;
+            issues_found += 1;
+        }
+    }
+    tx.commit()
+        .map_err(|e| format!("Échec commit transaction : {e}"))?;
+    Ok(issues_found)
+}
+
+/// Lance un scan SMB complet : crée une session en base, parcourt `source_path`
+/// via `scan_streaming`, audite chaque élément trouvé (`sharepoint_audit::check_file`),
+/// insère les `ScannedFile` et `AuditIssue` par lots transactionnels, émet
+/// `"scan-progress"` vers la fenêtre et fixe le statut final
+/// (`audited` = terminé avec succès — pas de variante `completed` dans `SessionStatus` —
+/// `cancelled` si annulé, `failed` en cas d'erreur).
+///
+/// Retourne l'`id` de la session créée.
+///
+/// # Errors
+/// Erreur si la session ne peut pas être créée, si le scan échoue, si une
+/// insertion en base échoue ou si le verrou DB est empoisonné.
+#[tauri::command]
+async fn start_scan(
+    source_path: String,
+    window: tauri::Window,
+    state: State<'_, AppState>,
+) -> Result<i64, String> {
+    // Réarmement du drapeau d'annulation pour ce nouveau scan.
+    let cancel = state.cancel_flag()?;
+    cancel.store(false, Ordering::SeqCst);
+
+    let session_id = {
+        let conn = state.db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+        let name = format!("Scan {}", Utc::now().format("%Y-%m-%d %H:%M:%S"));
+        let id = db::create_session(&conn, &name, &source_path)
+            .map_err(|e| format!("Échec création session : {e}"))?;
+        db::update_session_status(&conn, id, SessionStatus::Scanning)
+            .map_err(|e| format!("Échec statut scanning (session {id}) : {e}"))?;
+        id
+    };
+
+    let scanner = SmbScanner::new(ScanOptions::default());
+    let audit_config = AuditConfig::default();
+    let (item_tx, mut item_rx) = mpsc::channel::<ScannedItem>(BATCH_SIZE);
+    let (progress_tx, mut progress_rx) = mpsc::channel::<ScanProgress>(BATCH_SIZE);
+    let scan_task = tokio::spawn({
+        let source = std::path::PathBuf::from(&source_path);
+        let cancel = Arc::clone(&cancel);
+        async move { scanner.scan_streaming(&source, item_tx, progress_tx, cancel).await }
+    });
+
+    // `tokio::select!` n'est pas disponible (feature `macros` absente de Cargo.toml) :
+    // une tâche relais fusionne progression et items dans un seul canal d'événements.
+    // Ordre garanti : tous les items PRODUCT avant la progression finale du scan.
+    #[derive(Debug)]
+    enum ScanEvent {
+        Item(ScannedItem),
+        Progress(ScanProgressPayload),
+    }
+    let (event_tx, mut event_rx) = mpsc::channel::<ScanEvent>(BATCH_SIZE);
+    let relay = tokio::spawn(async move {
+        let mut items_open = true;
+        let mut progress_open = true;
+        while items_open || progress_open {
+            if items_open {
+                match item_rx.recv().await {
+                    Some(item) => {
+                        if progress_open {
+                            while let Ok(progress) = progress_rx.try_recv() {
+                                let _ = event_tx
+                                    .send(ScanEvent::Progress(ScanProgressPayload {
+                                        session_id,
+                                        current_path: progress.current_path,
+                                        files_scanned: progress.files_scanned,
+                                        dirs_scanned: progress.dirs_scanned,
+                                        total_size_bytes: progress.total_size_bytes,
+                                        errors: progress.errors,
+                                        issues_found: 0,
+                                        finished: false,
+                                    }))
+                                    .await;
+                            }
+                        }
+                        if event_tx.send(ScanEvent::Item(item)).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => items_open = false,
+                }
+            } else if progress_open {
+                match progress_rx.recv().await {
+                    Some(progress) => {
+                        let _ = event_tx
+                            .send(ScanEvent::Progress(ScanProgressPayload {
+                                session_id,
+                                current_path: progress.current_path,
+                                files_scanned: progress.files_scanned,
+                                dirs_scanned: progress.dirs_scanned,
+                                total_size_bytes: progress.total_size_bytes,
+                                errors: progress.errors,
+                                issues_found: 0,
+                                finished: false,
+                            }))
+                            .await;
+                    }
+                    None => progress_open = false,
+                }
+            }
+        }
+    });
+
+    let mut batch: Vec<ScannedItem> = Vec::with_capacity(BATCH_SIZE);
+    let mut issues_found: u64 = 0;
+    let mut outcome: Result<(), String> = Ok(());
+
+    // Boucle de consommation : insertion par lots + émission Tauri de la progression.
+    // Le verrou DB n'est jamais tenu pendant un `await`.
+    while let Some(event) = event_rx.recv().await {
+        match event {
+            ScanEvent::Item(item) => {
+                batch.push(item);
+                if batch.len() >= BATCH_SIZE {
+                    match flush_batch(&state.db, session_id, &audit_config, &batch) {
+                        Ok(n) => {
+                            issues_found += n;
+                            batch.clear();
+                        }
+                        Err(e) => {
+                            outcome = Err(e);
+                            cancel.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                    }
+                }
+            }
+            ScanEvent::Progress(mut payload) => {
+                payload.issues_found = issues_found;
+                let _ = window.emit(SCAN_PROGRESS_EVENT, payload);
+            }
+        }
+    }
+    drop(relay);
+
+    // Flush final du lot restant (sauf si le scan a déjà échoué en base).
+    if outcome.is_ok() && !batch.is_empty() {
+        match flush_batch(&state.db, session_id, &audit_config, &batch) {
+            Ok(n) => issues_found += n,
+            Err(e) => outcome = Err(e),
+        }
+    }
+
+    // Résultat du scanner (validation du chemin, erreurs d'E/S...).
+    let scan_result: Result<smb_scanner::ScanStats, String> = match scan_task.await {
+        Ok(Ok(stats)) => Ok(stats),
+        Ok(Err(e)) => Err(format!("Échec du scan : {e}")),
+        Err(e) => Err(format!("Tâche de scan terminée anormalement : {e}")),
+    };
+    if let Err(e) = scan_result
+        && outcome.is_ok()
+    {
+        outcome = Err(e);
+    }
+    let cancelled = cancel.load(Ordering::SeqCst);
+
+    let final_status = match &outcome {
+        Err(_) => SessionStatus::Failed,
+        Ok(()) if cancelled => SessionStatus::Cancelled,
+        Ok(()) => SessionStatus::Audited,
+    };
+
+    if let Ok(conn) = state.db.lock() {
+        let _ = db::update_session_status(&conn, session_id, final_status);
+    }
+
+    let _ = window.emit(
+        SCAN_PROGRESS_EVENT,
+        ScanProgressPayload {
+            session_id,
+            current_path: source_path.clone(),
+            files_scanned: 0,
+            dirs_scanned: 0,
+            total_size_bytes: 0,
+            errors: 0,
+            issues_found,
+            finished: true,
+        },
+    );
+
+    match outcome {
+        Ok(()) => Ok(session_id),
+        Err(e) => Err(e),
+    }
+}
+
+/// Annule le scan en cours : passe le drapeau partagé `AtomicBool` à `true`.
+/// Le scanner (`scan_streaming`) s'arrête à la prochaine itération et
+/// `start_scan` fixe alors le statut de la session à `cancelled`.
+///
+/// # Errors
+/// Erreur si le verrou du drapeau d'annulation est empoisonné.
+#[tauri::command]
+fn cancel_scan(state: State<'_, AppState>) -> Result<(), String> {
+    let cancel = state.cancel_flag()?;
+    cancel.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+/// Liste toutes les sessions présentes en base (triées par `id`).
+///
+/// # Errors
+/// Erreur si le verrou DB est empoisonné ou si la requête échoue.
+#[tauri::command]
+fn list_sessions(state: State<'_, AppState>) -> Result<Vec<Session>, String> {
+    let conn = state.db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+    db::list_sessions(&conn).map_err(|e| format!("Échec liste des sessions : {e}"))
+}
+
+/// Récupère les anomalies d'audit d'une session.
+///
+/// `session_id` arrive en `String` (contrat IPC demandé) et est converti en `i64`.
+///
+/// # Errors
+/// Erreur si `session_id` n'est pas un entier valide, si le verrou DB est
+/// empoisonné ou si la requête échoue.
+#[tauri::command]
+fn get_audit_issues(
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<DbAuditIssue>, String> {
+    let id: i64 = session_id
+        .parse()
+        .map_err(|_| format!("session_id invalide : {session_id:?}"))?;
+    let conn = state.db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+    db::get_audit_issues_by_session(&conn, id)
+        .map_err(|e| format!("Échec anomalies d'audit (session {id}) : {e}"))
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let app_data_dir = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&app_data_dir)?;
+            let db_path = app_data_dir.join(DB_FILE_NAME);
+            let db_path_str = db_path
+                .to_str()
+                .ok_or_else(|| format!("Chemin de base invalide : {}", db_path.display()))?;
+            let conn = db::init_db(db_path_str)
+                .map_err(|e| format!("Échec initialisation DB ({}): {e}", db_path.display()))?;
+            app.manage(AppState::new(conn));
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            start_scan,
+            cancel_scan,
+            list_sessions,
+            get_audit_issues
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
