@@ -1,4 +1,4 @@
-﻿# NexusMigration — v1.1.0
+﻿# NexusMigration — v1.1.1
 
 **NexusMigration** (par SYNÍR Studio) est une application bureautique Windows
 (Tauri v2 · Rust · React 19 · TypeScript) dédiée à l'**audit de partages de
@@ -33,16 +33,33 @@ de Microsoft 365 et corrigé/validé via une étape de pré-contrôle.
   Les fichiers et leurs anomalies sont persistés en SQLite par lots
   transactionnels.
 - **Audit SharePoint par segment** — chaque élément est contrôlé segment par
-  segment (dossiers + fichier) : caractères interdits
-  (`~ " # % & * : < > ? / \ { | }`), noms réservés Windows/SharePoint
-  (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`, `_vti_`, `desktop.ini`,
-  `forms`), espaces/points finaux, et longueur du chemin relatif projeté
-  (**> 400 caractères**). Statuts : `ready`, `name_fixed`, `path_too_long`,
-  `blocked`, `excluded`, `empty_file`, `reserved_name`, `invalid_chars`,
-  `max_size_exceeded`.
+  segment (dossiers + fichier) selon les règles officielles SharePoint Online
+  modernes :
+  - **9 caractères interdits bloquants** : `" * : < > ? / \ |` (sévérité
+    `Error`, statut `invalid_chars`) ;
+  - **`&`, `#`, `%`, `{`, `}` autorisés nativement** : conservés tels quels,
+    sans erreur (ex. `Marché & Contrat_2026.pdf` passe l'audit avec
+    **0 anomalie**) ;
+  - **caractères de contrôle interdits** : détectés indépendamment de la
+    configuration et signalés au format `U+XXXX` (sévérité `Error`, statut
+    `invalid_chars`) ;
+  - **espaces/points en début ou fin de segment** : signalés en `Warning`
+    (`leading_spaces`, `trailing_spaces`, `trailing_dots`), statut
+    `NameCorrected` (`name_fixed`) — corrigibles par le remediator, jamais
+    bloquants à eux seuls ;
+  - **noms réservés étendus** : `CON`, `PRN`, `AUX`, `NUL`, `COM0..9`,
+    `LPT0..9` — y compris sur le radical avant extension (ex. `CON.txt`) —,
+    `_vti_`, `desktop.ini`, `forms` (comparaison insensible à la casse,
+    statut `reserved_name`) ;
+  - **longueur du chemin relatif projeté > 400 caractères**
+    (`path_too_long`).
+  Statuts : `ready`, `name_fixed`, `path_too_long`, `blocked`, `excluded`,
+  `empty_file`, `reserved_name`, `invalid_chars`, `max_size_exceeded`.
 - **Simulation de renommage avec résolution de collisions (Dry-Run)** —
-  nettoyage automatique : caractères interdits remplacés par `_`, espaces et
-  points finaux supprimés, noms réservés préfixés par `_`, troncature
+  nettoyage automatique : les 9 caractères interdits SharePoint Online et les
+  caractères de contrôle sont remplacés par `_` (`&`, `#`, `%`, `{`, `}` sont
+  conservés), espaces et points de début/fin de segment supprimés, noms
+  réservés préfixés par `_`, troncature
   intelligente à 400 caractères préservant l'extension, et suffixes
   `_1`, `_2`, … en cas de collision (comparaison insensible à la casse).
   Règles littérales `RenameRule` appliquées dans l'ordre `priority, id`
@@ -68,6 +85,13 @@ de Microsoft 365 et corrigé/validé via une étape de pré-contrôle.
 
 - Bilingue **FR / EN** via `i18next` (`src/locales/fr.json`, `en.json`),
   français par défaut, aucun texte figé en dur dans les composants.
+- **Ergonomie UI (v1.1.1)** — fenêtre ouverte **maximisée par défaut**
+  (`maximized: true` dans `tauri.conf.json`) ; **pagination indépendante** sur
+  le tableau d'audit et le tableau DLP (50 / 100 / 250 / 500 lignes par page,
+  100 par défaut, page et taille propres à chaque tableau) ; chemins longs
+  **tronqués au milieu à 75 caractères** (`truncateMiddle`, chemin complet au
+  survol via l'attribut `title`) avec **retour à la ligne doux `break-words`**
+  sur les cellules concernées.
 - Sections : source SMB/local + suivi du scan, historique des sessions
   (SQLite), anomalies d'audit, simulation des corrections, export CSV et
   application des corrections avec modale de confirmation et bilan
@@ -98,6 +122,24 @@ données de l'application (`app_data_dir`), tables `sessions`,
 `remediation_log`.
 
 ## Notes de version
+
+### v1.1.1 — Alignement strict SharePoint Online & ergonomie UI
+
+- **Alignement strict des règles SharePoint Online modernes** sur la liste
+  officielle Microsoft : seuls les 9 caractères `" * : < > ? / \ |` sont
+  bloquants ; `&`, `#`, `%`, `{`, `}` sont autorisés nativement et conservés
+  par le remediator. Détection des caractères de contrôle (`U+XXXX`), des
+  espaces/points en début ou fin de segment (`Warning` / `NameCorrected`) et
+  des noms réservés étendus (`COM0`/`LPT0` inclus, radical avant extension
+  pris en compte).
+- **Ergonomie UI** : fenêtre maximisée par défaut, pagination indépendante des
+  tableaux d'audit et DLP (50 / 100 / 250 / 500 lignes par page), troncature
+  lisible des chemins à 75 caractères (`break-words`, chemin complet au
+  survol).
+- **Validation** : `cargo clippy --all-targets -- -D warnings` sans alerte et
+  **35 tests unitaires passants** (`cargo test`), dont
+  `Marché & Contrat_2026.pdf` accepté sans erreur et le blocage de
+  `*`, `:`, `<`, `>`, `?`, `|`, `"`.
 
 ### v1.1.0 (DLP/RGPD local)
 

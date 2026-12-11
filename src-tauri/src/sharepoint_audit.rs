@@ -87,14 +87,15 @@ impl Default for AuditConfig {
         Self {
             max_path_length: 400,
             max_file_size_bytes: 250 * 1024 * 1024 * 1024,
-            forbidden_chars: vec![
-                '"', '#', '%', '&', '*', ':', '<', '>', '?', '/', '\\', '{', '|', '}',
-            ],
+            // Les 9 caractères officiellement interdits par Microsoft
+            // SharePoint Online (`&`, `#`, `%`, `{`, `}` sont autorisés).
+            forbidden_chars: vec!['"', '*', ':', '<', '>', '?', '/', '\\', '|'],
             reserved_names: vec![
                 "CON",
                 "PRN",
                 "AUX",
                 "NUL",
+                "COM0",
                 "COM1",
                 "COM2",
                 "COM3",
@@ -104,6 +105,7 @@ impl Default for AuditConfig {
                 "COM7",
                 "COM8",
                 "COM9",
+                "LPT0",
                 "LPT1",
                 "LPT2",
                 "LPT3",
@@ -155,24 +157,35 @@ pub fn check_file(path: &Path, config: &AuditConfig) -> Result<AuditResult, Audi
 
     for segment in &segments {
         for c in segment.chars() {
-            if config.forbidden_chars.contains(&c) {
+            if c.is_control() || config.forbidden_chars.contains(&c) {
                 issues.push(AuditIssue {
                     issue_type: AuditIssueType::InvalidChars,
                     severity: IssueSeverity::Error,
-                    message: format!(
-                        "Character '{}' is forbidden in SharePoint file names",
-                        c
-                    ),
+                    message: if c.is_control() {
+                        format!(
+                            "Control character U+{:04X} is forbidden in SharePoint file names",
+                            c as u32
+                        )
+                    } else {
+                        format!(
+                            "Character '{}' is forbidden in SharePoint file names",
+                            c
+                        )
+                    },
                     suggestion: Some("_".to_string()),
                 });
                 status = ComplianceStatus::InvalidChars;
             }
         }
-        if config
-            .reserved_names
-            .iter()
-            .any(|r| r.eq_ignore_ascii_case(segment))
-        {
+        // Nom réservé : nom complet (`desktop.ini`) OU radical avant extension
+        // (`CON.txt`) — Windows réserve le radical, comparaison insensible à la casse.
+        let stem = match segment.rfind('.') {
+            Some(pos) if pos > 0 => &segment[..pos],
+            _ => segment.as_str(),
+        };
+        if config.reserved_names.iter().any(|r| {
+            r.eq_ignore_ascii_case(segment) || r.eq_ignore_ascii_case(stem)
+        }) {
             issues.push(AuditIssue {
                 issue_type: AuditIssueType::ReservedName,
                 severity: IssueSeverity::Critical,
@@ -183,6 +196,48 @@ pub fn check_file(path: &Path, config: &AuditConfig) -> Result<AuditResult, Audi
                 suggestion: Some(format!("_{}", segment)),
             });
             status = ComplianceStatus::ReservedName;
+        }
+
+        // Espaces/points en début ou fin de segment : interdits par SharePoint,
+        // corrigibles par le remediator (`NameCorrected`, jamais bloquant).
+        let starts_space_or_dot = segment.starts_with([' ', '.']);
+        let ends_space = segment.ends_with(' ');
+        let ends_dot = segment.ends_with('.');
+        if starts_space_or_dot {
+            issues.push(AuditIssue {
+                issue_type: AuditIssueType::LeadingSpaces,
+                severity: IssueSeverity::Warning,
+                message: format!(
+                    "Name segment '{}' starts with a space or a dot",
+                    segment
+                ),
+                suggestion: Some("Remove leading spaces/dots".to_string()),
+            });
+            if status == ComplianceStatus::Ready {
+                status = ComplianceStatus::NameCorrected;
+            }
+        }
+        if ends_space {
+            issues.push(AuditIssue {
+                issue_type: AuditIssueType::TrailingSpaces,
+                severity: IssueSeverity::Warning,
+                message: format!("Name segment '{}' ends with a space", segment),
+                suggestion: Some("Remove trailing spaces".to_string()),
+            });
+            if status == ComplianceStatus::Ready {
+                status = ComplianceStatus::NameCorrected;
+            }
+        }
+        if ends_dot {
+            issues.push(AuditIssue {
+                issue_type: AuditIssueType::TrailingDots,
+                severity: IssueSeverity::Warning,
+                message: format!("Name segment '{}' ends with a dot", segment),
+                suggestion: Some("Remove trailing dots".to_string()),
+            });
+            if status == ComplianceStatus::Ready {
+                status = ComplianceStatus::NameCorrected;
+            }
         }
     }
 
@@ -240,12 +295,72 @@ mod tests {
         assert_eq!(result.status, ComplianceStatus::Ready);
     }
 
-    /// `#` dans un segment de nom : erreur, même dans un chemin imbriqué.
+    /// `&`, `#`, `%`, `{`, `}` sont autorisés par SharePoint Online :
+    /// aucun de ces caractères ne doit générer d'erreur.
     #[test]
-    fn caractere_interdit_dans_segment_genere_erreur() {
+    fn esperluette_dans_nom_passe_l_audit_sans_erreur() {
+        for name in [
+            "Marché & Contrat_2026.pdf",
+            "Doc#2026.pdf",
+            "Rapport%2026.pdf",
+            "Budget{2026}.pdf",
+            "Note}finale.pdf",
+        ] {
+            let result = check_file(&PathBuf::from(name), &AuditConfig::default()).unwrap();
+            assert!(
+                result.issues.is_empty(),
+                "{name:?} ne devrait générer aucune erreur, issues: {:?}",
+                result.issues
+            );
+            assert_eq!(result.status, ComplianceStatus::Ready, "{name:?}");
+        }
+    }
+
+    /// Les caractères officiellement interdits (`"`, `*`, `:`, `<`, `>`, `?`, `|`)
+    /// dans un segment restent bloquants, même dans un chemin imbriqué.
+    /// (`/` et `\` sont des séparateurs : ils ne peuvent pas figurer dans un
+    /// segment après découpage, ils sont donc couverts hors de cette liste.)
+    #[test]
+    fn caracteres_interdits_dans_segment_generent_erreur() {
+        let config = AuditConfig::default();
+        for c in ['"', '*', ':', '<', '>', '?', '|'] {
+            let path = PathBuf::from(format!(r"SousDossier\Doc{c}2026.pdf"));
+            let result = check_file(&path, &config).unwrap();
+            assert!(
+                result
+                    .issues
+                    .iter()
+                    .any(|i| i.issue_type == AuditIssueType::InvalidChars
+                        && i.severity == IssueSeverity::Error),
+                "caractère {c:?} non bloqué, issues: {:?}",
+                result.issues
+            );
+            assert_eq!(result.status, ComplianceStatus::InvalidChars, "{c:?}");
+        }
+    }
+
+    /// Caractère interdit après un antislash (segment suivant sur Windows,
+    /// nom contenant `\` littéral sur non-Windows) : erreur dans tous les cas.
+    #[test]
+    fn caractere_interdit_apres_antislash_genere_erreur() {
         let result =
-            check_file(&PathBuf::from(r"SousDossier\Doc#2026.pdf"), &AuditConfig::default())
+            check_file(&PathBuf::from(r"Nom\Avec*Antislash.pdf"), &AuditConfig::default())
                 .unwrap();
+        assert!(
+            result
+                .issues
+                .iter()
+                .any(|i| i.issue_type == AuditIssueType::InvalidChars),
+            "issues: {:?}",
+            result.issues
+        );
+    }
+
+    /// Les caractères de contrôle sont interdits, indépendamment de la config.
+    #[test]
+    fn caractere_de_controle_genere_erreur() {
+        let result =
+            check_file(&PathBuf::from("Doc\u{1}2026.pdf"), &AuditConfig::default()).unwrap();
         assert!(
             result
                 .issues
@@ -257,37 +372,57 @@ mod tests {
         assert_eq!(result.status, ComplianceStatus::InvalidChars);
     }
 
-    /// Un nom contenant `\` littéral (segment unique sur non-Windows) :
-    /// `\` est interdit dans le nom du segment lui-même.
+    /// Espaces/points en début ou fin de segment : corrigibles (`NameCorrected`),
+    /// pas bloquants — le remediator les supprime.
     #[test]
-    fn antislash_dans_nom_genere_erreur() {
-        let result =
-            check_file(&PathBuf::from(r"Nom\Avec#Antislash.pdf"), &AuditConfig::default())
-                .unwrap();
-        assert!(
-            result
-                .issues
-                .iter()
-                .any(|i| i.issue_type == AuditIssueType::InvalidChars),
-            "issues: {:?}",
-            result.issues
-        );
+    fn espaces_et_points_de_bord_segment_signales_sans_bloquer() {
+        let cases: Vec<(PathBuf, AuditIssueType)> = vec![
+            (PathBuf::from(" rapport.pdf"), AuditIssueType::LeadingSpaces),
+            (PathBuf::from(".rapport.pdf"), AuditIssueType::LeadingSpaces),
+            (PathBuf::from("rapport.pdf "), AuditIssueType::TrailingSpaces),
+            (PathBuf::from("rapport.pdf."), AuditIssueType::TrailingDots),
+        ];
+        for (path, expected) in cases {
+            let result = check_file(&path, &AuditConfig::default()).unwrap();
+            assert!(
+                result.issues.iter().any(|i| i.issue_type == expected),
+                "{path:?} : issue {expected:?} absente, issues: {:?}",
+                result.issues
+            );
+            assert_eq!(
+                result.status,
+                ComplianceStatus::NameCorrected,
+                "{path:?}"
+            );
+        }
     }
 
-    /// Nom réservé détecté sur un segment de dossier, pas seulement le fichier.
+    /// Nom réservé détecté sur un segment de dossier, pas seulement le fichier,
+    /// et sur le radical avant extension (`CON.txt`) comme côté remediator.
     #[test]
     fn nom_reserve_sur_segment_parent_genere_erreur() {
-        let result =
-            check_file(&PathBuf::from(r"CON\Document_2026.pdf"), &AuditConfig::default())
-                .unwrap();
-        assert!(
-            result
-                .issues
-                .iter()
-                .any(|i| i.issue_type == AuditIssueType::ReservedName),
-            "issues: {:?}",
-            result.issues
-        );
+        let config = AuditConfig::default();
+        for path in [
+            PathBuf::from(r"CON\Document_2026.pdf"),
+            PathBuf::from("CON.txt"),
+            PathBuf::from("aux.doc"),
+            PathBuf::from("COM0.txt"),
+            PathBuf::from("lpt9.txt"),
+            PathBuf::from("_vti_"),
+            PathBuf::from("desktop.ini"),
+            PathBuf::from("forms"),
+        ] {
+            let result = check_file(&path, &config).unwrap();
+            assert!(
+                result
+                    .issues
+                    .iter()
+                    .any(|i| i.issue_type == AuditIssueType::ReservedName),
+                "{path:?} : nom réservé non détecté, issues: {:?}",
+                result.issues
+            );
+            assert_eq!(result.status, ComplianceStatus::ReservedName, "{path:?}");
+        }
     }
 
     /// Limite de 400 sur le chemin relatif complet normalisé (segments joints par `/`).
