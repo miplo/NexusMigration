@@ -27,7 +27,7 @@ use crate::db::{
 
 /// En-tête CSV du rapport d'audit (Lot 3).
 pub const CSV_HEADER: &str =
-    "relative_path,proposed_path,audit_status,issue_type,severity,message";
+    "relative_path,proposed_path,audit_status,issue_type,severity,message,sensitivity_level,sensitivity_reasons";
 
 /// Échappe un champ CSV (RFC 4180) : guillemets doublés, champ entouré de
 /// guillemets si présence de `,`, `"`, CR ou LF.
@@ -53,6 +53,8 @@ pub fn build_audit_csv(rows: &[AuditExportRow]) -> String {
             row.issue_type.as_deref().unwrap_or(""),
             row.severity.as_deref().unwrap_or(""),
             row.message.as_deref().unwrap_or(""),
+            row.sensitivity_level.as_str(),
+            row.sensitivity_reasons.as_deref().unwrap_or(""),
         ];
         out.push_str(
             &fields
@@ -394,7 +396,7 @@ mod tests {
     use super::*;
     use crate::db::{
         create_session, init_db, insert_scanned_file, update_file_audit_status, AuditStatus,
-        FileAttributes, ScannedFile,
+        FileAttributes, ScannedFile, SensitivityLevel,
     };
     use chrono::Utc;
     use std::fs as stdfs;
@@ -420,6 +422,8 @@ mod tests {
             audit_details: None,
             proposed_name: proposed.map(|p| p.rsplit('/').next().unwrap_or(p).to_string()),
             proposed_path: proposed.map(str::to_string),
+            sensitivity_level: SensitivityLevel::Internal,
+            sensitivity_reasons: None,
         }
     }
 
@@ -448,6 +452,8 @@ mod tests {
                 issue_type: Some("invalid_chars".to_string()),
                 severity: Some("error".to_string()),
                 message: Some("Caractère '#' interdit, à corriger \"vite\"".to_string()),
+                sensitivity_level: "confidential".to_string(),
+                sensitivity_reasons: Some("iban".to_string()),
             },
             AuditExportRow {
                 relative_path: "propre.txt".to_string(),
@@ -456,18 +462,20 @@ mod tests {
                 issue_type: None,
                 severity: None,
                 message: None,
+                sensitivity_level: "internal".to_string(),
+                sensitivity_reasons: None,
             },
         ];
         let csv = build_audit_csv(&rows);
         assert!(csv.starts_with('\u{FEFF}'), "BOM UTF-8 manquant");
         assert!(
-            csv.starts_with("\u{FEFF}relative_path,proposed_path,audit_status,issue_type,severity,message\r\n")
+            csv.starts_with("\u{FEFF}relative_path,proposed_path,audit_status,issue_type,severity,message,sensitivity_level,sensitivity_reasons\r\n")
         );
         assert!(
             csv.contains("\"Caractère '#' interdit, à corriger \"\"vite\"\"\""),
             "échappement RFC4180 incorrect : {csv}"
         );
-        assert!(csv.contains("propre.txt,,ready,,,"));
+        assert!(csv.contains("propre.txt,,ready,,,,internal,"));
         assert_eq!(csv.matches("\r\n").count(), 3);
     }
 

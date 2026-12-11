@@ -1,4 +1,5 @@
 mod db;
+mod dlp_scanner;
 mod remediation_exec;
 mod remediator;
 mod sharepoint_audit;
@@ -69,6 +70,7 @@ pub struct ScanProgressPayload {
     pub total_size_bytes: u64,
     pub errors: u64,
     pub issues_found: u64,
+    pub sensitive_files_found: u64,
     pub finished: bool,
 }
 
@@ -141,6 +143,8 @@ fn to_scanned_file(item: &ScannedItem, session_id: i64) -> ScannedFile {
         audit_details: None,
         proposed_name: None,
         proposed_path: None,
+        sensitivity_level: db::SensitivityLevel::Internal,
+        sensitivity_reasons: None,
     }
 }
 
@@ -156,12 +160,13 @@ fn flush_batch(
     session_id: i64,
     audit_config: &AuditConfig,
     batch: &[ScannedItem],
-) -> Result<u64, String> {
+) -> Result<(u64, u64), String> {
     let mut conn = db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
     let tx = conn
         .transaction()
         .map_err(|e| format!("Échec démarrage transaction : {e}"))?;
     let mut issues_found: u64 = 0;
+    let mut sensitive_found: u64 = 0;
     for item in batch {
         // `check_file` est synchrone et sans I/O : sûr sous le verrou DB (lot borné).
         let audit = sharepoint_audit::check_file(&item.path, audit_config);
@@ -169,7 +174,13 @@ fn flush_batch(
             Ok(result) => (Some(result), None),
             Err(e) => (None, Some(e.to_string())),
         };
-        let file = to_scanned_file(item, session_id);
+        let dlp = crate::dlp_scanner::classify_file(&item.path, &item.relative_path, item.size_bytes);
+        if dlp.level.rank() >= db::SensitivityLevel::Confidential.rank() {
+            sensitive_found += 1;
+        }
+        let mut file = to_scanned_file(item, session_id);
+        file.sensitivity_level = dlp.level;
+        file.sensitivity_reasons = if dlp.reasons.is_empty() { None } else { Some(dlp.reasons.join(";")) };
         let file_id = db::insert_scanned_file(&tx, &file)
             .map_err(|e| format!("Échec insertion {} : {e}", item.relative_path))?;
         let (status, details, proposed) = match &audited {
@@ -180,6 +191,8 @@ fn flush_batch(
             ),
             None => (DbAuditStatus::Blocked, audit_error.as_deref(), None),
         };
+        db::update_file_sensitivity(&tx, file_id, dlp.level, &dlp.reasons)
+            .map_err(|e| format!("Échec sensibilité {} : {e}", item.relative_path))?;
         db::update_file_audit_status(&tx, file_id, status, details, proposed, None)
             .map_err(|e| format!("Échec statut audit {} : {e}", item.relative_path))?;
         let Some(audit) = audited else { continue };
@@ -188,6 +201,8 @@ fn flush_batch(
                 id: 0,
                 file_id,
                 relative_path: item.relative_path.clone(),
+                sensitivity_level: dlp.level,
+                sensitivity_reasons: file.sensitivity_reasons.clone(),
                 session_id,
                 issue_type: map_issue_type(issue.issue_type),
                 severity: map_issue_severity(issue.severity),
@@ -202,7 +217,7 @@ fn flush_batch(
     }
     tx.commit()
         .map_err(|e| format!("Échec commit transaction : {e}"))?;
-    Ok(issues_found)
+    Ok((issues_found, sensitive_found))
 }
 
 /// Lance un scan SMB complet : crée une session en base, parcourt `source_path`
@@ -273,7 +288,7 @@ async fn start_scan(
                                         dirs_scanned: progress.dirs_scanned,
                                         total_size_bytes: progress.total_size_bytes,
                                         errors: progress.errors,
-                                        issues_found: 0,
+                                        issues_found: 0, sensitive_files_found: 0,
                                         finished: false,
                                     }))
                                     .await;
@@ -296,7 +311,7 @@ async fn start_scan(
                                 dirs_scanned: progress.dirs_scanned,
                                 total_size_bytes: progress.total_size_bytes,
                                 errors: progress.errors,
-                                issues_found: 0,
+                                issues_found: 0, sensitive_files_found: 0,
                                 finished: false,
                             }))
                             .await;
@@ -309,6 +324,7 @@ async fn start_scan(
 
     let mut batch: Vec<ScannedItem> = Vec::with_capacity(BATCH_SIZE);
     let mut issues_found: u64 = 0;
+    let mut sensitive_found: u64 = 0;
     let mut outcome: Result<(), String> = Ok(());
 
     // Boucle de consommation : insertion par lots + émission Tauri de la progression.
@@ -319,8 +335,9 @@ async fn start_scan(
                 batch.push(item);
                 if batch.len() >= BATCH_SIZE {
                     match flush_batch(&state.db, session_id, &audit_config, &batch) {
-                        Ok(n) => {
+                        Ok((n, s)) => {
                             issues_found += n;
+                            sensitive_found += s;
                             batch.clear();
                         }
                         Err(e) => {
@@ -333,6 +350,7 @@ async fn start_scan(
             }
             ScanEvent::Progress(mut payload) => {
                 payload.issues_found = issues_found;
+                payload.sensitive_files_found = sensitive_found;
                 let _ = window.emit(SCAN_PROGRESS_EVENT, payload);
             }
         }
@@ -342,7 +360,7 @@ async fn start_scan(
     // Flush final du lot restant (sauf si le scan a déjà échoué en base).
     if outcome.is_ok() && !batch.is_empty() {
         match flush_batch(&state.db, session_id, &audit_config, &batch) {
-            Ok(n) => issues_found += n,
+            Ok((n, s)) => { issues_found += n; sensitive_found += s; }
             Err(e) => outcome = Err(e),
         }
     }
@@ -396,6 +414,7 @@ async fn start_scan(
             total_size_bytes: scan_stats.as_ref().map_or(0, |s| s.scanned_size_bytes),
             errors: scan_stats.as_ref().map_or(0, |s| s.errors),
             issues_found,
+            sensitive_files_found: sensitive_found,
             finished: true,
         },
     );
@@ -436,6 +455,14 @@ fn list_sessions(state: State<'_, AppState>) -> Result<Vec<Session>, String> {
 /// # Errors
 /// Erreur si `session_id` n'est pas un entier valide, si le verrou DB est
 /// empoisonné ou si la requête échoue.
+/// Liste les fichiers sensibles (DLP) d'une session.
+#[tauri::command]
+fn list_sensitive_files(session_id: String, state: State<'_, AppState>) -> Result<Vec<ScannedFile>, String> {
+    let id: i64 = session_id.parse().map_err(|_| format!("session_id invalide : {session_id:?}"))?;
+    let conn = state.db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+    db::list_sensitive_files(&conn, id).map_err(|e| format!("Échec fichiers sensibles (session {id}) : {e}"))
+}
+
 #[tauri::command]
 fn get_audit_issues(
     session_id: String,
@@ -634,6 +661,7 @@ pub fn run() {
             start_scan,
             cancel_scan,
             list_sessions,
+            list_sensitive_files,
             get_audit_issues,
             preview_remediation,
             export_audit_csv,

@@ -20,6 +20,7 @@
     "volume": "Volume scanné",
     "errors": "Erreurs",
     "issues": "Anomalies détectées",
+    "sensitive": "Fichiers sensibles (DLP)",
     "currentPath": "Chemin courant"
   },
   "sessions": {
@@ -65,6 +66,20 @@
     "applyResultStatusSkipped": "Ignorée",
     "applyResultStatusFailed": "Échec",
     "none": "—"
+  },
+  "dlp": {
+    "title": "Données sensibles (DLP / RGPD) — analyse locale",
+    "empty": "Aucun fichier sensible détecté.",
+    "selectSession": "Sélectionnez une session dans l'historique.",
+    "count": "{{count}} fichier(s) sensible(s)",
+    "relativePath": "Chemin relatif",
+    "level": "Sensibilité",
+    "reasons": "Motifs (catégories)",
+    "public": "Public",
+    "internal": "Interne",
+    "confidential": "Confidentiel",
+    "restricted": "Restreint",
+    "note": "Détection 100 % locale : seules les catégories sont-stockées, jamais les valeurs brutes."
   },
   "status": {
     "pending": "En attente",

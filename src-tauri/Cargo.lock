@@ -3420,9 +3420,10 @@ dependencies = [
 
 [[package]]
 name = "tauri-app"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "chrono",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

@@ -6,6 +6,8 @@ import type {
   ApplyRemediationReport,
   AuditIssue,
   RemediationMode,
+  ScannedFile,
+  SensitivityLevel,
   Session,
 } from "./types/migration";
 
@@ -18,6 +20,7 @@ interface ScanProgressPayload {
   total_size_bytes: number;
   errors: number;
   issues_found: number;
+  sensitive_files_found: number;
   finished: boolean;
 }
 
@@ -54,6 +57,7 @@ function App() {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [selectedSessionId, setSelectedSessionId] = useState<number | null>(null);
   const [issues, setIssues] = useState<AuditIssue[]>([]);
+  const [sensitiveFiles, setSensitiveFiles] = useState<ScannedFile[]>([]);
   const [loadingSessions, setLoadingSessions] = useState(false);
   const [loadingIssues, setLoadingIssues] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -79,6 +83,13 @@ function App() {
     } finally {
       setLoadingSessions(false);
     }
+  }, []);
+
+  const loadSensitiveFiles = useCallback(async (sessionId: number) => {
+    try {
+      const data = await invoke<ScannedFile[]>("list_sensitive_files", { sessionId: String(sessionId) });
+      setSensitiveFiles(data);
+    } catch { setSensitiveFiles([]); }
   }, []);
 
   const loadAuditIssues = useCallback(async (sessionId: number) => {
@@ -147,7 +158,7 @@ function App() {
       const sessionId = await invoke<number>("start_scan", { sourcePath: path });
       setSelectedSessionId(sessionId);
       await loadSessions();
-      await loadAuditIssues(sessionId);
+      await loadAuditIssues(sessionId); void loadSensitiveFiles(sessionId);
     } catch (e) {
       setError(toErrorMessage(e));
       setScanState("finished");
@@ -169,7 +180,7 @@ function App() {
   async function handleSelectSession(sessionId: number) {
     setSelectedSessionId(sessionId);
     setIssues([]);
-    await loadAuditIssues(sessionId);
+    await loadAuditIssues(sessionId); void loadSensitiveFiles(sessionId);
   }
 
   async function handlePreviewRemediation() {
@@ -231,6 +242,18 @@ function App() {
         ? "progress.finished"
         : "progress.idle";
 
+  const sensitivityClass: Record<SensitivityLevel, string> = {
+    public: "bg-emerald-100 text-emerald-800",
+    internal: "bg-neutral-100 text-neutral-700",
+    confidential: "bg-amber-100 text-amber-800",
+    restricted: "bg-red-100 text-red-800",
+  };
+  const sensitivityBadge = (level: SensitivityLevel) => (
+    <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${sensitivityClass[level]}`}>
+      {t(`dlp.${level}`, { defaultValue: level })}
+    </span>
+  );
+
   const severityClass: Record<AuditIssue["severity"], string> = {
     info: "bg-sky-100 text-sky-800",
     warning: "bg-amber-100 text-amber-800",
@@ -290,7 +313,7 @@ function App() {
         <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
           <h2 className="text-base font-semibold">{t("progress.title")}</h2>
           <p className="mt-1 text-sm text-neutral-500">{t(progressStatusKey)}</p>
-          <dl className="mt-4 grid grid-cols-2 gap-3 text-sm md:grid-cols-5">
+          <dl className="mt-4 grid grid-cols-2 gap-3 text-sm md:grid-cols-6">
             <div>
               <dt className="text-neutral-500">{t("progress.files")}</dt>
               <dd className="mt-0.5 font-semibold">{progress?.files_scanned ?? 0}</dd>
@@ -310,6 +333,10 @@ function App() {
             <div>
               <dt className="text-neutral-500">{t("progress.issues")}</dt>
               <dd className="mt-0.5 font-semibold">{progress?.issues_found ?? 0}</dd>
+            </div>
+            <div>
+              <dt className="text-neutral-500">{t("progress.sensitive")}</dt>
+              <dd className="mt-0.5 font-semibold text-red-700">{progress?.sensitive_files_found ?? sensitiveFiles.length}</dd>
             </div>
           </dl>
           {progress?.current_path ? (
@@ -496,6 +523,7 @@ function App() {
                 <thead>
                   <tr className="border-b border-neutral-200 text-neutral-500">
                     <th className="px-2 py-2 font-medium">{t("audit.relativePath")}</th>
+                    <th className="px-2 py-2 font-medium">{t("dlp.level")}</th>
                     <th className="px-2 py-2 font-medium">{t("audit.type")}</th>
                     <th className="px-2 py-2 font-medium">{t("audit.severity")}</th>
                     <th className="px-2 py-2 font-medium">{t("audit.message")}</th>
@@ -508,6 +536,7 @@ function App() {
                       <td className="px-2 py-2 text-neutral-600" title={issue.relative_path}>
                         {issue.relative_path}
                       </td>
+                      <td className="px-2 py-2" title={issue.sensitivity_reasons ?? undefined}>{sensitivityBadge(issue.sensitivity_level)}</td>
                       <td className="px-2 py-2">{t(`issueType.${issue.issue_type}`, { defaultValue: issue.issue_type })}</td>
                       <td className="px-2 py-2">
                         <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${severityClass[issue.severity]}`}>
@@ -516,6 +545,34 @@ function App() {
                       </td>
                       <td className="px-2 py-2">{issue.message}</td>
                       <td className="px-2 py-2">{issue.suggested_fix ?? t("audit.none")}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+        <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
+          <h2 className="text-base font-semibold">{t("dlp.title")}</h2>
+          <p className="mt-1 text-sm text-neutral-500">{t("dlp.count", { count: sensitiveFiles.length })} · {t("dlp.note")}</p>
+          {selectedSessionId === null ? (
+            <p className="mt-3 text-sm text-neutral-500">{t("dlp.selectSession")}</p>
+          ) : sensitiveFiles.length === 0 ? (
+            <p className="mt-3 text-sm text-neutral-500">{t("dlp.empty")}</p>
+          ) : (
+            <div className="mt-3 overflow-x-auto">
+              <table className="w-full text-left text-sm">
+                <thead><tr className="border-b border-neutral-200 text-neutral-500">
+                  <th className="px-2 py-2 font-medium">{t("dlp.relativePath")}</th>
+                  <th className="px-2 py-2 font-medium">{t("dlp.level")}</th>
+                  <th className="px-2 py-2 font-medium">{t("dlp.reasons")}</th>
+                </tr></thead>
+                <tbody>
+                  {sensitiveFiles.map((f) => (
+                    <tr key={f.id} className="border-b border-neutral-100">
+                      <td className="px-2 py-2" title={f.relative_path}>{f.relative_path}</td>
+                      <td className="px-2 py-2">{sensitivityBadge(f.sensitivity_level)}</td>
+                      <td className="px-2 py-2 text-neutral-600">{f.sensitivity_reasons ?? t("audit.none")}</td>
                     </tr>
                   ))}
                 </tbody>

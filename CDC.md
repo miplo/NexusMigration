@@ -68,6 +68,12 @@ Analyse automatique de chaque élément inventorié selon les limites officielle
 - Exploration des sites SharePoint et bibliothèques de documents disponibles sur le tenant.
 - Transfert résilient par morceaux (*Chunked Upload Session* via Microsoft Graph API) avec gestion des limites de débit (*throttling* HTTP 429 / `Retry-After`), reprise sur erreur, conservation des dates de création/modification d'origine et mode incrémental (*delta* basé sur la date de modification ou l'empreinte).
 
+#### Module DLP/RGPD : Détection locale de données sensibles (100 % hors-ligne)
+- Classificateur `dlp_scanner.rs` appliqué pendant `start_scan` : aucun appel réseau ; analyse du `relative_path` et, pour les fichiers texte légers (`.txt/.csv/.md/.xml/.json/.log` ≤ 512 Ko), des 64 premiers Ko lus sur disque.
+- Niveaux `public < internal < confidential < restricted`, priorité au plus haut. **Restricted** : NIR français (regex) + mots-clés santé/social (`arret maladie`, `certificat médical`, `rqth`, `inaptitude`, …). **Confidential** : IBAN (regex, ex. `FR76…`) + BIC/SWIFT/bancaire (`rib`, `iban`, `bic`, `virement`) + RH/paie (`bulletin de paie`, `salaire`, `rémunération`, `contrat de travail`, `cv_`, …).
+- Persistance SQLite uniquement : `sensitivity_level` (`internal` par défaut) + `sensitivity_reasons` (catégories jointes par `;`, ex. `nir;iban`). **Jamais de valeur sensible brute** (NIR/IBAN) en base, en CSV ou en log. Migration sûre `ALTER TABLE` sur base existante.
+- UI : badge rouge (`restricted`) / ambre (`confidential`), compteur de fichiers sensibles pendant le scan, section dédiée via `list_sensitive_files`, colonnes ajoutées au CSV d'audit.
+
 #### Module 5 : Journal d'Audit & Traçabilité
 - Historique complet des sessions d'analyse et de migration (horodatage, utilisateur, source, cible, statut par fichier, erreurs éventuelles).
 - Filtrage par statut, recherche instantanée (`Ctrl+K`) et export des journaux pour archivage administratif.
