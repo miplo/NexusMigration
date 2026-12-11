@@ -160,6 +160,19 @@ function App() {
     await loadAuditIssues(sessionId);
   }
 
+  async function handlePreviewRemediation() {
+    if (selectedSessionId === null) return;
+    setError(null);
+    try {
+      const data = await invoke<AuditIssue[]>("preview_remediation", {
+        sessionId: String(selectedSessionId),
+      });
+      setIssues(data);
+    } catch (e) {
+      setError(toErrorMessage(e));
+    }
+  }
+
   const progressStatusKey =
     scanState === "running"
       ? "progress.running"
@@ -306,7 +319,17 @@ function App() {
           )}
         </section>
         <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
-          <h2 className="text-base font-semibold">{t("audit.title")}</h2>
+          <div className="flex items-center justify-between">
+            <h2 className="text-base font-semibold">{t("audit.title")}</h2>
+            <button
+              type="button"
+              onClick={() => void handlePreviewRemediation()}
+              disabled={selectedSessionId === null || loadingIssues}
+              className="rounded-lg bg-neutral-900 px-4 py-1.5 text-sm font-medium text-white hover:bg-neutral-700 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {t("audit.previewRemediation")}
+            </button>
+          </div>
           {selectedSessionId === null ? (
             <p className="mt-3 text-sm text-neutral-500">{t("audit.selectSession")}</p>
           ) : loadingIssues ? (

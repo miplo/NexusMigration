@@ -41,6 +41,7 @@
     "severity": "Severity",
     "message": "Message",
     "suggestedFix": "Suggested fix",
+    "previewRemediation": "Preview fixes",
     "none": "—"
   },
   "status": {
