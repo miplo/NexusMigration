@@ -1,5 +1,76 @@
 {
   "app": {
-    "title": "NexusMigrate"
+    "title": "NexusMigrate",
+    "subtitle": "Interface de test — scan et audit"
+  },
+  "scan": {
+    "sourceLabel": "Chemin source (SMB ou dossier local)",
+    "sourcePlaceholder": "\\\\serveur\\partage\\dossier ou C:\\chemin\\local",
+    "start": "Lancer le scan",
+    "cancel": "Annuler",
+    "sourceRequired": "Saisissez un chemin source."
+  },
+  "progress": {
+    "title": "Suivi du scan",
+    "idle": "Aucun scan en cours",
+    "running": "Scan en cours…",
+    "finished": "Scan terminé",
+    "files": "Fichiers scannés",
+    "dirs": "Dossiers scannés",
+    "volume": "Volume scanné",
+    "errors": "Erreurs",
+    "issues": "Anomalies détectées",
+    "currentPath": "Chemin courant"
+  },
+  "sessions": {
+    "title": "Historique des sessions",
+    "empty": "Aucune session pour le moment.",
+    "refresh": "Actualiser",
+    "source": "Source",
+    "status": "Statut",
+    "created": "Créée le",
+    "files": "Fichiers",
+    "size": "Volume"
+  },
+  "audit": {
+    "title": "Anomalies d'audit",
+    "empty": "Aucune anomalie pour cette session.",
+    "selectSession": "Sélectionnez une session dans l'historique.",
+    "relativePath": "Chemin relatif",
+    "type": "Type",
+    "severity": "Sévérité",
+    "message": "Message",
+    "suggestedFix": "Suggestion de correction",
+    "none": "—"
+  },
+  "status": {
+    "pending": "En attente",
+    "scanning": "Scan en cours",
+    "scanned": "Scannée",
+    "auditing": "Audit en cours",
+    "audited": "Auditée",
+    "migrating": "Migration en cours",
+    "migrated": "Migrée",
+    "failed": "Échec",
+    "cancelled": "Annulée"
+  },
+  "issueType": {
+    "path_too_long": "Chemin trop long",
+    "invalid_chars": "Caractères invalides",
+    "reserved_name": "Nom réservé",
+    "leading_trailing_spaces": "Espaces en début/fin",
+    "trailing_dots": "Points finaux",
+    "empty_file": "Fichier vide",
+    "max_size_exceeded": "Taille maximale dépassée",
+    "invalid_extension": "Extension invalide"
+  },
+  "severity": {
+    "info": "Info",
+    "warning": "Avertissement",
+    "error": "Erreur",
+    "critical": "Critique"
+  },
+  "common": {
+    "loading": "Chargement…"
   }
 }

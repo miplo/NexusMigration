@@ -1,5 +1,76 @@
 {
   "app": {
-    "title": "NexusMigrate"
+    "title": "NexusMigrate",
+    "subtitle": "Test interface — scan and audit"
+  },
+  "scan": {
+    "sourceLabel": "Source path (SMB or local folder)",
+    "sourcePlaceholder": "\\\\server\\share\\folder or C:\\local\\path",
+    "start": "Start scan",
+    "cancel": "Cancel",
+    "sourceRequired": "Enter a source path."
+  },
+  "progress": {
+    "title": "Scan progress",
+    "idle": "No scan in progress",
+    "running": "Scan in progress…",
+    "finished": "Scan finished",
+    "files": "Scanned files",
+    "dirs": "Scanned folders",
+    "volume": "Scanned volume",
+    "errors": "Errors",
+    "issues": "Issues found",
+    "currentPath": "Current path"
+  },
+  "sessions": {
+    "title": "Session history",
+    "empty": "No sessions yet.",
+    "refresh": "Refresh",
+    "source": "Source",
+    "status": "Status",
+    "created": "Created",
+    "files": "Files",
+    "size": "Volume"
+  },
+  "audit": {
+    "title": "Audit issues",
+    "empty": "No issues for this session.",
+    "selectSession": "Select a session from the history.",
+    "relativePath": "Relative path",
+    "type": "Type",
+    "severity": "Severity",
+    "message": "Message",
+    "suggestedFix": "Suggested fix",
+    "none": "—"
+  },
+  "status": {
+    "pending": "Pending",
+    "scanning": "Scanning",
+    "scanned": "Scanned",
+    "auditing": "Auditing",
+    "audited": "Audited",
+    "migrating": "Migrating",
+    "migrated": "Migrated",
+    "failed": "Failed",
+    "cancelled": "Cancelled"
+  },
+  "issueType": {
+    "path_too_long": "Path too long",
+    "invalid_chars": "Invalid characters",
+    "reserved_name": "Reserved name",
+    "leading_trailing_spaces": "Leading/trailing spaces",
+    "trailing_dots": "Trailing dots",
+    "empty_file": "Empty file",
+    "max_size_exceeded": "Maximum size exceeded",
+    "invalid_extension": "Invalid extension"
+  },
+  "severity": {
+    "info": "Info",
+    "warning": "Warning",
+    "error": "Error",
+    "critical": "Critical"
+  },
+  "common": {
+    "loading": "Loading…"
   }
 }

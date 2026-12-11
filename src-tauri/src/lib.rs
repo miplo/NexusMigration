@@ -179,6 +179,7 @@ fn flush_batch(
             let db_issue = DbAuditIssue {
                 id: 0,
                 file_id,
+                relative_path: item.relative_path.clone(),
                 session_id,
                 issue_type: map_issue_type(issue.issue_type),
                 severity: map_issue_severity(issue.severity),
@@ -339,11 +340,16 @@ async fn start_scan(
     }
 
     // Résultat du scanner (validation du chemin, erreurs d'E/S...).
-    let scan_result: Result<smb_scanner::ScanStats, String> = match scan_task.await {
-        Ok(Ok(stats)) => Ok(stats),
-        Ok(Err(e)) => Err(format!("Échec du scan : {e}")),
-        Err(e) => Err(format!("Tâche de scan terminée anormalement : {e}")),
-    };
+    // Les compteurs réels sont conservés pour le payload final (jamais remis à 0).
+    let (scan_stats, scan_result): (Option<smb_scanner::ScanStats>, Result<(), String>) =
+        match scan_task.await {
+            Ok(Ok(stats)) => {
+                let result = Ok(());
+                (Some(stats), result)
+            }
+            Ok(Err(e)) => (None, Err(format!("Échec du scan : {e}"))),
+            Err(e) => (None, Err(format!("Tâche de scan terminée anormalement : {e}"))),
+        };
     if let Err(e) = scan_result
         && outcome.is_ok()
     {
@@ -366,10 +372,10 @@ async fn start_scan(
         ScanProgressPayload {
             session_id,
             current_path: source_path.clone(),
-            files_scanned: 0,
-            dirs_scanned: 0,
-            total_size_bytes: 0,
-            errors: 0,
+            files_scanned: scan_stats.as_ref().map_or(0, |s| s.scanned_files),
+            dirs_scanned: scan_stats.as_ref().map_or(0, |s| s.scanned_dirs),
+            total_size_bytes: scan_stats.as_ref().map_or(0, |s| s.scanned_size_bytes),
+            errors: scan_stats.as_ref().map_or(0, |s| s.errors),
             issues_found,
             finished: true,
         },
