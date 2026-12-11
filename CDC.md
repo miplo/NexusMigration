@@ -38,3 +38,54 @@ NexusMigrate/
         ├── sharepoint_audit.rs  # Moteur de règles de conformité SharePoint Online
         ├── sanitizer.rs         # Simulation et correction automatique des noms/chemins
         └── graph_client.rs      # Connecteur Microsoft Graph API (Entra ID, upload par blocs)
+
+### 3. PÉRIMÈTRE FONCTIONNEL PAR MODULES
+
+#### Module 1 : Scanner de Sources Réseau (SMB / UNC)
+* Sélection d'un ou plusieurs répertoires sources (lecteur mappé ou chemin UNC `\\SERVEUR\Partage\Dossier`) via le sélecteur natif Windows (`tauri-plugin-dialog`) ou saisie directe.
+* Parcours récursif haute performance (via `walkdir` / `tokio`) avec calcul en temps réel du nombre de dossiers, du nombre de fichiers, du volume total (Mo/Go) et des dates de création/modification.
+* Possibilité d'exclure des motifs (ex. `~$*`, `Thumbs.db`, `.DS_Store`, `*.tmp`) et d'annuler un scan en cours proprement.
+
+#### Module 2 : Moteur d'Audit de Compatibilité SharePoint Online
+Analyse automatique de chaque élément inventorié selon les limites officielles de Microsoft SharePoint Online :
+1. **Longueur totale du chemin URL :** Détection des chemins dépassant **400 caractères** une fois projetés sur l'URL cible SharePoint (`https://tenant.sharepoint.com/sites/...`).
+2. **Caractères interdits dans les noms de fichiers/dossiers :** Détection de `~ " # % & * : < > ? / \ { | }`.
+3. **Noms et préfixes/suffixes réservés :** Espaces en début ou fin de nom, points en fin de nom, noms réservés Windows/SharePoint (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`, `_vti_`, `desktop.ini`, `forms`).
+4. **Fichiers vides (0 octet) :** Signalement des fichiers de taille nulle (souvent rejetés ou problématiques lors de la synchronisation OneDrive/SharePoint).
+5. **Taille maximale de fichier :** Alerte sur les fichiers dépassant la limite configurée (jusqu'à 250 Go sur SharePoint Online).
+6. **Classification par statut :** `Prêt`, `Nom corrigé` (correction automatique applicable), `Chemin > 400 car.` (nécessite troncature ou réorganisation), `Bloqué / Exclu`.
+
+#### Module 3 : Règles de Remédiation, Mapping & Simulation (« Dry-Run »)
+* **Nettoyage automatique configurable :** Remplacement des caractères interdits par `_` ou `-`, suppression des espaces/points finaux, troncature intelligente des noms trop longs tout en préservant l'extension.
+* **Mapping Source → Cible :** Association d'un dossier SMB source à un site SharePoint, une bibliothèque de documents et un sous-dossier cible.
+* **Mode Simulation (`Dry-Run`) :** Prévisualisation complète des transformations avant tout envoi réseau et export d'un **rapport d'audit détaillé (CSV / PDF)** listant les anomalies détectées et les corrections proposées.
+
+#### Module 4 : Authentification Microsoft Entra ID & Transfert SharePoint (Lot ultérieur)
+* Connexion sécurisée via **Microsoft Entra ID (OAuth2 / App Registration)** avec stockage des secrets dans le Gestionnaire d'identifiants Windows.
+* Exploration des sites SharePoint et bibliothèques de documents disponibles sur le tenant.
+* Transfert résilient par morceaux (*Chunked Upload Session* via Microsoft Graph API) avec gestion des limites de débit (*throttling* HTTP 429 / `Retry-After`), reprise sur erreur, conservation des dates de création/modification d'origine et mode incrémental (*delta* basé sur la date de modification ou l'empreinte).
+
+#### Module 5 : Journal d'Audit & Traçabilité
+* Historique complet des sessions d'analyse et de migration (horodatage, utilisateur, source, cible, statut par fichier, erreurs éventuelles).
+* Filtrage par statut, recherche instantanée (`Ctrl+K`) et export des journaux pour archivage administratif.
+
+---
+
+### 4. FEUILLE DE ROUTE PAR LOTS
+
+| Lot | Périmètre technique | Livrable concret à valider |
+| :--- | :--- | :--- |
+| **Lot 1** | **Socle Tauri v2, UI bilingue FR/EN, Scanner SMB & Audit SharePoint** | Application desktop fonctionnelle capable de scanner un dossier réseau SMB, d'appliquer toutes les règles de compatibilité SharePoint, d'afficher les métriques et le tableau détaillé des anomalies, et d'exporter un rapport d'audit. |
+| **Lot 2** | **Moteur de Remédiation, Mapping & Simulation (Dry-Run)** | Écran de configuration des règles de nettoyage, troncature des chemins > 400 caractères, prévisualisation avant/après et export du rapport d'analyse PDF/CSV. |
+| **Lot 3** | **Connecteur Microsoft Entra ID & Explorateur SharePoint** | Authentification OAuth2 sécurisée (Keyring Windows), sélection des sites et bibliothèques SharePoint cibles via Microsoft Graph API. |
+| **Lot 4** | **Moteur de Transfert Résilient & Journal d'Audit complet** | Upload par blocs via Graph API, gestion du throttling HTTP 429, migration incrémentale, reprise sur incident et traçabilité complète. |
+
+---
+
+### 5. CONTRÔLES QUALITÉ OBLIGATOIRES À CHAQUE ÉTAPE
+Avant chaque validation de lot ou commit :
+1. `npm run typecheck` : zéro erreur TypeScript.
+2. `npm run lint` : zéro erreur de lint.
+3. `cargo check --manifest-path src-tauri/Cargo.toml` : compilation Rust sans erreur.
+4. `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` : zéro avertissement Clippy.
+5. Aucun secret, clé API ou donnée client en dur dans le dépôt Git.
