@@ -157,6 +157,60 @@
     "kindCatchallCleanup": "Dossiers fourre-tout",
     "kindDeduplicate": "Dédoublonnage"
   },
+  "help": {
+    "rot": "ROT = Redundant, Obsolete, Trivial (redondant, obsolète, trivial). Volume récupérable = octets des fichiers triviaux (0 o, ~$*, .tmp…) + obsolètes (non modifiés depuis plus de 5 ans) + copies excédentaires des doublons (même nom/taille, confirmées par SHA-256 quand possible). 0 % = rien à purger ; plus le % est élevé, plus la migration peut être allégée avant transfert.",
+    "sensitivityRC": "Niveaux DLP/RGPD détectés 100 % en local, jamais de valeur brute stockée. R = Restreint (rouge) : NIR français, santé/social (arrêt maladie, RQTH…). C = Confidentiel (ambre) : IBAN FR76…, BIC/bancaire, paie/RH (bulletin de paie, salaire, contrat…). Public/Interne n'ont déclenché aucun motif sensible. Cloisonnez R/C dans des sites SharePoint dédiés, sans partage externe.",
+    "usefulVsGross": "Volume brut = total scanné sur le disque. Volume utile = brut − ROT récupérable (trivials + obsolètes > 5 ans + copies doublons en trop) : c'est ce qui justifie réellement d'être migré vers SharePoint. L'écart entre les deux mesure l'allègement possible avant migration.",
+    "depth": "Profondeur d'arborescence = nombre de dossiers imbriqués au-dessus du fichier. À partir de 5 niveaux (≥ 5), SharePoint Online et les outils deviennent pénibles : chemins longs, navigation confuse. Objectif cible : 2 à 3 niveaux maximum, le reste en colonnes de métadonnées.",
+    "catchall": "Dossier fourre-tout : racine générique sans signification métier (« Divers », « Vrac », « Nouveau dossier », « Copie de… »). Il masque une absence de classement : re-classez son contenu par métier/mots-clés avant migration, et interdisez ces noms dans la cible.",
+    "auditStatuses": "Statuts d'audit SharePoint : Ready = prêt, rien à corriger. NameCorrected (name_fixed) = nom corrigeable automatiquement (espaces/points de début ou fin), simple Warning. PathTooLong = chemin relatif projeté > 400 caractères, à raccourcir. Blocked = bloqué (caractères interdits, nom réservé, erreur) : correction manuelle requise avant migration.",
+    "remediationModes": "Deux modes d'application des corrections. Copie assainie : copie les fichiers corrigés vers un répertoire cible neuf, source intacte — recommandé. Renommage sur place : renomme directement les fichiers existants à leur emplacement — définitif, à réserver aux cas maîtrisés. Dans les deux cas, aucun écrasement silencieux."
+  },
+  "tabs": {
+    "audit": "Audit de conformité & Remédiation",
+    "org": "Diagnostic & Préconisations"
+  },
+  "recovery": {
+    "title": "Récupération au démarrage",
+    "message": "{{count}} session(s) interrompue(s) (coupure réseau, fermeture brutale ou plantage) ont été nettoyées au lancement : leurs données partielles ont été supprimées pour garantir une base saine.",
+    "dismiss": "Fermer"
+  },
+  "releaseNotes": {
+    "button": "Notes de version",
+    "title": "Notes de version — NexusMigrate v1.2.0",
+    "loading": "Chargement des notes de version…",
+    "close": "Fermer"
+  },
+  "orgProgress": {
+    "title": "Analyse organisationnelle en cours",
+    "metrics": "Calcul des métriques ROT…",
+    "duplicates": "Vérification SHA-256 des doublons…",
+    "depth": "Analyse de profondeur…",
+    "recommendations": "Génération des préconisations…",
+    "done": "Analyse terminée",
+    "filesProcessed": "{{processed}} / {{total}} fichiers traités"
+  },
+  "orgCharts": {
+    "volumeDistribution": "Répartition du volume",
+    "useful": "Volume utile à migrer",
+    "duplicates": "Doublons (Redundant)",
+    "obsolete": "Obsolètes (> 5 ans)",
+    "trivial": "Triviaux (0 o / temporaires)",
+    "sensitivityDistribution": "Répartition de la sensibilité RGPD",
+    "files": "{{count}} fichiers ({{percent}} %)",
+    "topBranchesChart": "Top 10 des branches racines (volume)",
+    "branchSensitiveRestricted": "Contient des données Restreint (R)",
+    "branchSensitiveConfidential": "Contient des données Confidentiel (C)",
+    "branchNormal": "Aucune donnée sensible R/C"
+  },
+  "sessionsActions": {
+    "actions": "Actions",
+    "delete": "Supprimer",
+    "deleteConfirmTitle": "Supprimer cette session ?",
+    "deleteConfirmMessage": "La session et toutes ses données associées (fichiers scannés, anomalies, journal de remédiation) seront définitivement supprimées. Cette action est irréversible.",
+    "deleteConfirm": "Supprimer définitivement",
+    "deleteCancel": "Annuler"
+  },
   "pagination": {
     "rowsPerPage": "Lignes par page",
     "showing": "Affichage {{from}}–{{to}} sur {{total}}",

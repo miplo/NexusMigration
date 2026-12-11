@@ -258,6 +258,9 @@ pub struct SharePointMapping {
 
 pub fn init_db(db_path: &str) -> DbResult<Connection> {
     let conn = Connection::open(db_path)?;
+    // Active l'application des clés étrangères (ON DELETE CASCADE du schéma)
+    // pour garantir l'intégrité référentielle sur toutes les connexions.
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     conn.execute_batch(MIGRATIONS)?;
     ensure_sensitivity_columns(&conn)?;
     Ok(conn)
@@ -436,6 +439,114 @@ pub fn list_sessions(conn: &Connection) -> DbResult<Vec<Session>> {
         .query_map([], map_row_to_session)?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(sessions)
+}
+
+/// Statuts de session considérés comme « en cours d'exécution » : si l'une
+/// de ces valeurs subsiste en base au démarrage, c'est que l'application a
+/// été interrompue (coupure réseau, fermeture brutale, plantage) avant
+/// d'écrire le statut final. La liste couvre les valeurs historiques /
+/// externes éventuellement présentes dans une base existante (`running`,
+/// `in_progress`, `remediating`) en plus des statuts actifs de l'enum.
+pub const INTERRUPTED_STATUSES: &[&str] = &[
+    "running",
+    "in_progress",
+    "scanning",
+    "auditing",
+    "migrating",
+    "remediating",
+];
+
+/// Compte les lignes supprimées et journalise la récupération d'une session.
+struct RecoveryStats {
+    remediation_log: usize,
+    audit_issues: usize,
+    scanned_files: usize,
+}
+
+/// Supprime intégralement une session et ses données associées.
+/// Transactionnel : tout ou rien. Les suppressions enfants sont explicites
+/// (fonctionne même si `PRAGMA foreign_keys` est désactivé sur la connexion).
+fn delete_session_data(tx: &rusqlite::Transaction<'_>, session_id: i64) -> DbResult<RecoveryStats> {
+    let remediation_log = tx.execute(
+        "DELETE FROM remediation_log WHERE session_id = ?1",
+        params![session_id],
+    )?;
+    let audit_issues = tx.execute(
+        "DELETE FROM audit_issues WHERE session_id = ?1",
+        params![session_id],
+    )?;
+    let scanned_files = tx.execute(
+        "DELETE FROM scanned_files WHERE session_id = ?1",
+        params![session_id],
+    )?;
+    tx.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
+    Ok(RecoveryStats {
+        remediation_log,
+        audit_issues,
+        scanned_files,
+    })
+}
+
+/// Résilience au démarrage (v1.2.0) : identifie les sessions restées bloquées
+/// sur un statut d'exécution (`running`, `in_progress`, `scanning`,
+/// `auditing`, `migrating`, `remediating`) — signe d'une interruption brutale
+/// (coupure réseau, fermeture forcée, plantage) — et **supprime
+/// intégralement** leurs données partielles dans une seule transaction :
+/// `remediation_log`, `audit_issues`, `scanned_files`, puis la ligne dans
+/// `sessions`, afin de garantir une base saine sans données corrompues ou
+/// incomplètes. Les sessions terminées ou en échec/annulation sont
+/// conservées intactes.
+///
+/// Retourne les identifiants des sessions nettoyées (vide si aucune).
+pub fn recover_interrupted_sessions(conn: &mut Connection) -> DbResult<Vec<i64>> {
+    let placeholders = INTERRUPTED_STATUSES
+        .iter()
+        .map(|_| "?")
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT id FROM sessions WHERE status IN ({placeholders}) ORDER BY id"
+    );
+    let mut interrupted: Vec<i64> = {
+        let mut stmt = conn.prepare(&sql)?;
+        stmt.query_map(rusqlite::params_from_iter(INTERRUPTED_STATUSES.iter().copied()), |row| {
+            row.get::<_, i64>(0)
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    if interrupted.is_empty() {
+        return Ok(interrupted);
+    }
+    let tx = conn.transaction()?;
+    for session_id in &interrupted {
+        let stats = delete_session_data(&tx, *session_id)?;
+        eprintln!(
+            "[NexusMigrate] Récupération v1.2.0 : session interrompue {session_id} \
+             supprimée (remediation_log={}, audit_issues={}, scanned_files={}).",
+            stats.remediation_log, stats.audit_issues, stats.scanned_files
+        );
+    }
+    tx.commit()?;
+    interrupted.dedup();
+    Ok(interrupted)
+}
+
+/// Supprime une session et toutes ses données associées (cascade explicite,
+/// transactionnelle) : `remediation_log`, `audit_issues`, `scanned_files`,
+/// puis la ligne dans `sessions`. Retourne `true` si la session existait.
+pub fn delete_session(conn: &mut Connection, session_id: i64) -> DbResult<bool> {
+    let exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sessions WHERE id = ?1",
+        params![session_id],
+        |row| row.get(0),
+    )?;
+    if exists == 0 {
+        return Ok(false);
+    }
+    let tx = conn.transaction()?;
+    delete_session_data(&tx, session_id)?;
+    tx.commit()?;
+    Ok(true)
 }
 
 fn map_row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
@@ -1090,6 +1201,148 @@ mod tests {
         assert_eq!(log[0].mode, RemediationMode::Copy);
         assert_eq!(log[0].status, RemediationStatus::Applied);
         assert_eq!(log[0].destination_path.as_deref(), Some(r"C:\dst\Doc_1.pdf"));
+    }
+
+    /// `get_session` lève `QueryReturnedNoRows` quand la session a disparu :
+    /// on normalise en `Option` pour les assertions des tests de v1.2.0.
+    fn session_exists(conn: &Connection, session_id: i64) -> bool {
+        matches!(get_session(conn, session_id), Ok(Some(_)))
+    }
+
+    fn count_for_session(conn: &Connection, table: &str, session_id: i64) -> i64 {
+        conn.query_row(
+            &format!("SELECT COUNT(*) FROM {table} WHERE session_id = ?1"),
+            params![session_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    /// Insère une session avec un statut brut arbitraire + données partielles
+    /// (fichier scanné, anomalie d'audit, ligne de journal de remédiation).
+    fn seed_session(conn: &Connection, name: &str, status: &str) -> i64 {
+        let id = create_session(conn, name, r"C:\seed").unwrap();
+        conn.execute(
+            "UPDATE sessions SET status = ?1 WHERE id = ?2",
+            params![status, id],
+        )
+        .unwrap();
+        let now = Utc::now();
+        let file = ScannedFile {
+            id: 0,
+            session_id: id,
+            relative_path: "partiel.txt".to_string(),
+            name: "partiel.txt".to_string(),
+            extension: Some("txt".to_string()),
+            size_bytes: 10,
+            created_at: now,
+            modified_at: now,
+            accessed_at: None,
+            attributes: FileAttributes::None,
+            audit_status: None,
+            audit_details: None,
+            proposed_name: None,
+            proposed_path: None,
+            sensitivity_level: SensitivityLevel::Internal,
+            sensitivity_reasons: None,
+        };
+        let file_id = insert_scanned_file(conn, &file).unwrap();
+        insert_audit_issue(
+            conn,
+            &AuditIssue {
+                id: 0,
+                file_id,
+                relative_path: String::new(),
+                sensitivity_level: SensitivityLevel::Internal,
+                sensitivity_reasons: None,
+                session_id: id,
+                issue_type: AuditIssueType::InvalidChars,
+                severity: IssueSeverity::Error,
+                message: "Caractère invalide".to_string(),
+                suggested_fix: None,
+                created_at: now,
+            },
+        )
+        .unwrap();
+        insert_remediation_log(
+            conn,
+            &RemediationLogEntry {
+                id: 0,
+                session_id: id,
+                file_id: Some(file_id),
+                relative_path: "partiel.txt".to_string(),
+                proposed_path: None,
+                destination_path: None,
+                mode: RemediationMode::Copy,
+                status: RemediationStatus::Applied,
+                message: None,
+                created_at: now,
+            },
+        )
+        .unwrap();
+        id
+    }
+
+    #[test]
+    fn recover_interrupted_sessions_supprime_running_conserve_completed() {
+        let tmp = NamedTempFile::new().unwrap();
+        let mut conn = init_db(tmp.path().to_str().unwrap()).unwrap();
+        // Session interrompue (statut brut `running`) avec données partielles.
+        let running_id = seed_session(&conn, "Interrompue", "running");
+        // Sessions terminées / figées : doivent être conservées intactes.
+        let completed_id = seed_session(&conn, "Terminée", "audited");
+        let failed_id = seed_session(&conn, "Échec", "failed");
+
+        let recovered = recover_interrupted_sessions(&mut conn).unwrap();
+        assert_eq!(recovered, vec![running_id]);
+
+        // La session interrompue et toutes ses données ont disparu.
+        assert!(!session_exists(&conn, running_id));
+        assert_eq!(count_for_session(&conn, "scanned_files", running_id), 0);
+        assert_eq!(count_for_session(&conn, "audit_issues", running_id), 0);
+        assert_eq!(count_for_session(&conn, "remediation_log", running_id), 0);
+
+        // Les sessions completed / failed restent intactes, données comprises.
+        for kept_id in [completed_id, failed_id] {
+            assert!(session_exists(&conn, kept_id));
+            assert_eq!(count_for_session(&conn, "scanned_files", kept_id), 1);
+            assert_eq!(count_for_session(&conn, "audit_issues", kept_id), 1);
+            assert_eq!(count_for_session(&conn, "remediation_log", kept_id), 1);
+        }
+
+        // Idempotent : un second passage ne nettoie plus rien.
+        assert!(recover_interrupted_sessions(&mut conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn recover_interrupted_sessions_couvre_statuts_actifs() {
+        let tmp = NamedTempFile::new().unwrap();
+        let mut conn = init_db(tmp.path().to_str().unwrap()).unwrap();
+        let scanning_id = seed_session(&conn, "Scan", "scanning");
+        let remediating_id = seed_session(&conn, "Remediation", "remediating");
+        let migrated_id = seed_session(&conn, "Migrée", "migrated");
+
+        let recovered = recover_interrupted_sessions(&mut conn).unwrap();
+        assert_eq!(recovered, vec![scanning_id, remediating_id]);
+        assert!(session_exists(&conn, migrated_id));
+    }
+
+    #[test]
+    fn delete_session_supprime_en_cascade() {
+        let tmp = NamedTempFile::new().unwrap();
+        let mut conn = init_db(tmp.path().to_str().unwrap()).unwrap();
+        let id = seed_session(&conn, "À supprimer", "audited");
+        let kept = seed_session(&conn, "Conservée", "audited");
+
+        assert!(delete_session(&mut conn, id).unwrap());
+        assert!(!session_exists(&conn, id));
+        assert_eq!(count_for_session(&conn, "scanned_files", id), 0);
+        assert_eq!(count_for_session(&conn, "audit_issues", id), 0);
+        assert_eq!(count_for_session(&conn, "remediation_log", id), 0);
+        assert!(session_exists(&conn, kept));
+
+        // Session déjà absente : false, sans erreur.
+        assert!(!delete_session(&mut conn, id).unwrap());
     }
 
     #[test]

@@ -157,6 +157,60 @@
     "kindCatchallCleanup": "Catch-all folders",
     "kindDeduplicate": "Deduplication"
   },
+  "help": {
+    "rot": "ROT = Redundant, Obsolete, Trivial. Recoverable volume = bytes of trivial files (0 B, ~$*, .tmp…) + obsolete files (not modified for more than 5 years) + surplus duplicate copies (same name/size, SHA-256-confirmed when possible). 0% = nothing to purge; the higher the %, the more the migration can be slimmed down before transfer.",
+    "sensitivityRC": "DLP/GDPR levels detected 100% locally, raw values are never stored. R = Restricted (red): French NIR, health/social keywords (sick leave, RQTH…). C = Confidential (amber): FR76… IBAN, BIC/banking, payroll/HR (payslip, salary, employment contract…). Public/Internal triggered no sensitive pattern. Isolate R/C in dedicated SharePoint sites with external sharing disabled.",
+    "usefulVsGross": "Gross volume = total scanned on disk. Useful volume = gross − recoverable ROT (trivials + obsolete > 5 years + surplus duplicate copies): this is what genuinely deserves to be migrated to SharePoint. The gap between the two measures the savings achievable before migration.",
+    "depth": "Tree depth = number of nested folders above a file. From 5 levels (≥ 5), SharePoint Online and tooling become painful: long paths, confusing navigation. Target: 2–3 levels maximum, the rest as metadata columns.",
+    "catchall": "Catch-all folder: a generic root with no business meaning (“Divers”, “Misc”, “New folder”, “Copy of…”). It hides missing classification: re-file its content by business topic/keywords before migration, and ban such names in the target.",
+    "auditStatuses": "SharePoint audit statuses: Ready = ready, nothing to fix. NameCorrected (name_fixed) = automatically fixable name (leading/trailing spaces or dots), a simple Warning. PathTooLong = projected relative path > 400 characters, must be shortened. Blocked = blocked (forbidden characters, reserved name, error): manual correction required before migration.",
+    "remediationModes": "Two ways to apply fixes. Sanitized copy: copies corrected files to a brand-new target folder, source untouched — recommended. Rename in place: renames existing files where they are — permanent, use carefully. In both cases, nothing is ever silently overwritten."
+  },
+  "tabs": {
+    "audit": "Compliance Audit & Remediation",
+    "org": "Diagnostics & Recommendations"
+  },
+  "recovery": {
+    "title": "Startup recovery",
+    "message": "{{count}} interrupted session(s) (network outage, abrupt close or crash) were cleaned up at startup: their partial data was deleted to keep the database healthy.",
+    "dismiss": "Dismiss"
+  },
+  "releaseNotes": {
+    "button": "Release notes",
+    "title": "Release notes — NexusMigrate v1.2.0",
+    "loading": "Loading release notes…",
+    "close": "Close"
+  },
+  "orgProgress": {
+    "title": "Organizational analysis running",
+    "metrics": "Computing ROT metrics…",
+    "duplicates": "Verifying duplicates (SHA-256)…",
+    "depth": "Analyzing depth…",
+    "recommendations": "Generating recommendations…",
+    "done": "Analysis complete",
+    "filesProcessed": "{{processed}} / {{total}} files processed"
+  },
+  "orgCharts": {
+    "volumeDistribution": "Volume breakdown",
+    "useful": "Useful volume to migrate",
+    "duplicates": "Duplicates (Redundant)",
+    "obsolete": "Obsolete (> 5 years)",
+    "trivial": "Trivial (0 B / temp)",
+    "sensitivityDistribution": "GDPR sensitivity breakdown",
+    "files": "{{count}} files ({{percent}}%)",
+    "topBranchesChart": "Top 10 root branches (volume)",
+    "branchSensitiveRestricted": "Contains Restricted (R) data",
+    "branchSensitiveConfidential": "Contains Confidential (C) data",
+    "branchNormal": "No sensitive R/C data"
+  },
+  "sessionsActions": {
+    "actions": "Actions",
+    "delete": "Delete",
+    "deleteConfirmTitle": "Delete this session?",
+    "deleteConfirmMessage": "The session and all its associated data (scanned files, issues, remediation log) will be permanently deleted. This cannot be undone.",
+    "deleteConfirm": "Delete permanently",
+    "deleteCancel": "Cancel"
+  },
   "pagination": {
     "rowsPerPage": "Rows per page",
     "showing": "Showing {{from}}–{{to}} of {{total}}",

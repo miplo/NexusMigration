@@ -255,6 +255,26 @@ export interface OrgDiagnosticReport {
   duplicate_groups: DuplicateGroup[];
   restricted_files: number;
   confidential_files: number;
+  public_files: number;
+  internal_files: number;
   sensitive_bytes: number;
   recommendations: OrgRecommendation[];
+}
+
+/** Payload `org-analysis-progress` (Rust `OrgAnalysisProgressPayload`, v1.2.0). */
+export type OrgAnalysisStep = "metrics" | "duplicates" | "depth" | "recommendations" | "done";
+
+export interface OrgAnalysisProgressPayload {
+  session_id: number;
+  step: OrgAnalysisStep;
+  percent: number;
+  files_processed: number;
+  total_files: number;
+  finished: boolean;
+}
+
+/** Rapport de récupération au démarrage (Rust `RecoveryInfo`, v1.2.0). */
+export interface RecoveryInfo {
+  recovered_count: number;
+  recovered_session_ids: number[];
 }
