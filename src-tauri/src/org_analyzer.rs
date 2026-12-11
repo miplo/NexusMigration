@@ -108,9 +108,79 @@ pub struct OrgDiagnosticReport {
     pub duplicate_groups: Vec<DuplicateGroup>,
     pub restricted_files: i64,
     pub confidential_files: i64,
+    /// Répartition complète de la sensibilité (graphique RGPD v1.2.0) :
+    /// `public_files + internal_files + confidential_files + restricted_files
+    /// == total_files`.
+    pub public_files: i64,
+    pub internal_files: i64,
     pub sensitive_bytes: i64,
     pub recommendations: Vec<OrgRecommendation>,
 }
+/// Étape courante de l'analyse organisationnelle (v1.2.0) : codes stables
+/// traduits côté frontend (i18n) pour l'indicateur d'activité temps réel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrgAnalysisStep {
+    /// « Calcul des métriques ROT… » (parcours principal des fichiers).
+    Metrics,
+    /// « Vérification SHA-256 des doublons… » (hash des candidats <= 100 Mo).
+    Duplicates,
+    /// « Analyse de profondeur… » (histogramme / branches trop profondes).
+    Depth,
+    /// « Génération des préconisations… »
+    Recommendations,
+    /// Analyse terminée.
+    Done,
+}
+
+impl OrgAnalysisStep {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            OrgAnalysisStep::Metrics => "metrics",
+            OrgAnalysisStep::Duplicates => "duplicates",
+            OrgAnalysisStep::Depth => "depth",
+            OrgAnalysisStep::Recommendations => "recommendations",
+            OrgAnalysisStep::Done => "done",
+        }
+    }
+}
+
+/// Événement de progression émis pendant l'analyse (converti en événement
+/// Tauri `org-analysis-progress` par `lib.rs`).
+#[derive(Debug, Clone)]
+pub struct OrgAnalysisProgress {
+    pub session_id: i64,
+    pub step: OrgAnalysisStep,
+    /// Pourcentage global estimé (0-100).
+    pub percent: f64,
+    /// Fichiers traités dans l'étape courante (ou global selon l'étape).
+    pub files_processed: i64,
+    pub total_files: i64,
+    pub finished: bool,
+}
+
+/// Callback de progression : peut être `None` (tests / appelants sans UI).
+pub type OrgProgressCallback<'a> = Option<&'a (dyn Fn(OrgAnalysisProgress) + Send + Sync)>;
+
+fn emit_progress(
+    callback: OrgProgressCallback<'_>,
+    session_id: i64,
+    step: OrgAnalysisStep,
+    percent: f64,
+    files_processed: i64,
+    total_files: i64,
+) {
+    if let Some(cb) = callback {
+        cb(OrgAnalysisProgress {
+            session_id,
+            step,
+            percent: percent.clamp(0.0, 100.0),
+            files_processed,
+            total_files,
+            finished: matches!(step, OrgAnalysisStep::Done),
+        });
+    }
+}
+
 fn fmt_bytes(b: i64) -> String {
     let units = ["o", "Kio", "Mio", "Gio", "Tio"];
     let mut v = b as f64; let mut i = 0;
@@ -199,14 +269,14 @@ fn session_source(conn: &Connection, sid: i64) -> Result<String, String> {
         .map_err(|_| format!("Session introuvable : {sid}"))
 }
 
-pub fn analyze_session_organization(conn: &Connection, session_id: &str) -> Result<OrgDiagnosticReport, String> {
+pub fn analyze_session_organization(conn: &Connection, session_id: &str, progress: &std::sync::mpsc::SyncSender<OrgAnalysisProgress>) -> Result<OrgDiagnosticReport, String> {
     let sid: i64 = session_id.parse().map_err(|_| format!("session_id invalide : {session_id:?}"))?;
     let source_path = session_source(conn, sid)?;
     let rows = load_rows(conn, sid)?;
-    analyze_rows(sid, &source_path, &rows, DEFAULT_OBSOLETE_DAYS, Utc::now())
+    analyze_rows(sid, &source_path, &rows, DEFAULT_OBSOLETE_DAYS, Utc::now(), Some(&move |p| { let _ = progress.send(p); }))
 }
 
-fn analyze_rows(sid: i64, source_path: &str, rows: &[FileRow], threshold_days: i64, now: DateTime<Utc>) -> Result<OrgDiagnosticReport, String> {
+fn analyze_rows(sid: i64, source_path: &str, rows: &[FileRow], threshold_days: i64, now: DateTime<Utc>, progress: OrgProgressCallback<'_>) -> Result<OrgDiagnosticReport, String> {
     let cutoff = now - chrono::Duration::days(threshold_days);
     let root = PathBuf::from(source_path);
     let mut total_bytes: i64 = 0;
@@ -214,6 +284,7 @@ fn analyze_rows(sid: i64, source_path: &str, rows: &[FileRow], threshold_days: i
     let mut hist = DepthHistogram::default();
     let (mut max_depth, mut depth_sum, mut deep_files) = (0i64, 0i64, 0i64);
     let (mut restricted, mut confidential, mut sensitive_bytes) = (0i64, 0i64, 0i64);
+    let (mut public_count, mut internal_count) = (0i64, 0i64);
     let mut is_trivial: HashSet<String> = HashSet::new();
     let mut is_obsolete: HashSet<String> = HashSet::new();
     let mut branch_map: HashMap<String, BranchAgg> = HashMap::new();
@@ -221,6 +292,9 @@ fn analyze_rows(sid: i64, source_path: &str, rows: &[FileRow], threshold_days: i
     let mut deep_map: HashMap<String, i64> = HashMap::new();
     let mut dup_map: HashMap<(String, i64), Vec<String>> = HashMap::new();
 
+    let total_rows = rows.len() as i64;
+    emit_progress(progress, sid, OrgAnalysisStep::Metrics, 0.0, 0, total_rows);
+    let mut processed: i64 = 0;
     for f in rows {
         total_bytes += f.size_bytes;
         let trivial = f.size_bytes == 0 || is_trivial_name(&f.name);
@@ -240,7 +314,8 @@ fn analyze_rows(sid: i64, source_path: &str, rows: &[FileRow], threshold_days: i
         match f.sensitivity_level.as_str() {
             "restricted" => { restricted += 1; sensitive_bytes += f.size_bytes; }
             "confidential" => { confidential += 1; sensitive_bytes += f.size_bytes; }
-            _ => {}
+            "public" => { public_count += 1; }
+            _ => { internal_count += 1; }
         }
         let segs = split_segments(&f.relative_path);
         if !segs.is_empty() {
@@ -262,12 +337,20 @@ fn analyze_rows(sid: i64, source_path: &str, rows: &[FileRow], threshold_days: i
         if f.size_bytes > 0 && !trivial {
             dup_map.entry((f.name.to_lowercase(), f.size_bytes)).or_default().push(f.relative_path.clone());
         }
+        processed += 1;
+        if processed % 500 == 0 {
+            let pct = if total_rows > 0 { processed as f64 * 40.0 / total_rows as f64 } else { 40.0 };
+            emit_progress(progress, sid, OrgAnalysisStep::Metrics, pct, processed, total_rows);
+        }
     }
-    analyze_rows_tail(sid, source_path, now, threshold_days, total_bytes, &mut rot, is_trivial, is_obsolete, hist, max_depth, depth_sum, deep_files, deep_map, restricted, confidential, sensitive_bytes, branch_map, catch_map, dup_map, &root)
+    emit_progress(progress, sid, OrgAnalysisStep::Metrics, 40.0, processed, total_rows);
+    analyze_rows_tail(sid, source_path, now, threshold_days, total_bytes, &mut rot, is_trivial, is_obsolete, hist, max_depth, depth_sum, deep_files, deep_map, restricted, confidential, public_count, internal_count, sensitive_bytes, branch_map, catch_map, dup_map, &root, progress)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn analyze_rows_tail(sid: i64, source_path: &str, now: DateTime<Utc>, threshold_days: i64, total_bytes: i64, rot: &mut RotBreakdown, is_trivial: HashSet<String>, is_obsolete: HashSet<String>, hist: DepthHistogram, max_depth: i64, depth_sum: i64, deep_files: i64, deep_map: HashMap<String, i64>, restricted: i64, confidential: i64, sensitive_bytes: i64, branch_map: HashMap<String, BranchAgg>, catch_map: HashMap<String, (i64, i64)>, dup_map: HashMap<(String, i64), Vec<String>>, root: &Path) -> Result<OrgDiagnosticReport, String> {
+fn analyze_rows_tail(sid: i64, source_path: &str, now: DateTime<Utc>, threshold_days: i64, total_bytes: i64, rot: &mut RotBreakdown, is_trivial: HashSet<String>, is_obsolete: HashSet<String>, hist: DepthHistogram, max_depth: i64, depth_sum: i64, deep_files: i64, deep_map: HashMap<String, i64>, restricted: i64, confidential: i64, public_files: i64, internal_files: i64, sensitive_bytes: i64, branch_map: HashMap<String, BranchAgg>, catch_map: HashMap<String, (i64, i64)>, dup_map: HashMap<(String, i64), Vec<String>>, root: &Path, progress: OrgProgressCallback<'_>) -> Result<OrgDiagnosticReport, String> {
+    let total_files_all = (hist.level_0_2_files + hist.level_3_4_files + hist.level_5_plus_files).max(0);
+    emit_progress(progress, sid, OrgAnalysisStep::Duplicates, 45.0, 0, total_files_all);
     let mut groups = Vec::new();
     for ((name, size), mut paths) in dup_map {
         if paths.len() < 2 { continue; }
@@ -291,6 +374,7 @@ fn analyze_rows_tail(sid: i64, source_path: &str, now: DateTime<Utc>, threshold_
         rot.duplicate_wasted_bytes += (paths.len() as i64 - 1) * size;
         groups.push(DuplicateGroup { file_name: name, size_bytes: size, count: paths.len() as i64, wasted_bytes: (paths.len() as i64 - 1) * size, confirmed, paths });
     }
+    emit_progress(progress, sid, OrgAnalysisStep::Duplicates, 70.0, total_files_all, total_files_all);
     groups.sort_by_key(|a| std::cmp::Reverse(a.wasted_bytes));
     let mut dup_extra = 0i64; let mut dup_extra_files = 0i64;
     for g in &groups { for (i, p) in g.paths.iter().enumerate() {
@@ -308,14 +392,18 @@ fn analyze_rows_tail(sid: i64, source_path: &str, now: DateTime<Utc>, threshold_
     deep_branches.sort();
     let n_files = hist.level_0_2_files + hist.level_3_4_files + hist.level_5_plus_files;
     let avg_depth = if n_files > 0 { depth_sum as f64 / n_files as f64 } else { 0.0 };
+    emit_progress(progress, sid, OrgAnalysisStep::Depth, 85.0, total_files_all, total_files_all);
+    emit_progress(progress, sid, OrgAnalysisStep::Recommendations, 95.0, total_files_all, total_files_all);
     let recommendations = build_recommendations(rot, rot_pct, deep_files, &deep_branches, restricted, confidential, sensitive_bytes, &catchall, &groups, threshold_days);
+    emit_progress(progress, sid, OrgAnalysisStep::Done, 100.0, total_files_all, total_files_all);
     Ok(OrgDiagnosticReport {
         session_id: sid, source_path: source_path.to_string(), generated_at: now,
         obsolete_threshold_days: threshold_days, total_files: n_files,
         total_size_bytes: total_bytes, useful_size_bytes: useful, rot: rot.clone(), rot_percent: rot_pct,
         max_depth, average_depth: avg_depth, depth_histogram: hist, deep_files, deep_branches,
         top_branches: top, catchall_folders: catchall, duplicate_groups: groups,
-        restricted_files: restricted, confidential_files: confidential, sensitive_bytes, recommendations,
+        restricted_files: restricted, confidential_files: confidential,
+        public_files, internal_files, sensitive_bytes, recommendations,
     })
 }
 
@@ -384,7 +472,7 @@ mod tests {
         let name = p.rsplit('/').next().unwrap_or(p).to_string();
         FileRow { relative_path: p.into(), name, size_bytes: size, modified_at: now - chrono::Duration::days(days_ago), sensitivity_level: sens.into() }
     }
-    fn run(rows: &[FileRow]) -> OrgDiagnosticReport { analyze_rows(1, r"C:\nonexistent_src", rows, DEFAULT_OBSOLETE_DAYS, Utc::now()).unwrap() }
+    fn run(rows: &[FileRow]) -> OrgDiagnosticReport { analyze_rows(1, r"C:\nonexistent_src", rows, DEFAULT_OBSOLETE_DAYS, Utc::now(), None).unwrap() }
     #[test] fn doublons_sans_double_comptage() {
         let rows = vec![row("a/doc.pdf", 100, 0, "internal"), row("b/doc.pdf", 100, 0, "internal"), row("c/doc.pdf", 100, 2000, "internal"), row("vide.txt", 0, 0, "internal")];
         let r = run(&rows);

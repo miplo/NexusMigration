@@ -1,4 +1,4 @@
-﻿# NexusMigration — v1.1.1
+﻿# NexusMigration — v1.2.0
 
 **NexusMigration** (par SYNÍR Studio) est une application bureautique Windows
 (Tauri v2 · Rust · React 19 · TypeScript) dédiée à l'**audit de partages de
@@ -122,6 +122,60 @@ données de l'application (`app_data_dir`), tables `sessions`,
 `remediation_log`.
 
 ## Notes de version
+
+### v1.2.0 — Résilience, ergonomie, pédagogie & visualisations
+
+- **Résilience au démarrage** — routine transactionnelle
+  `recover_interrupted_sessions` exécutée dans le `setup` Tauri : les
+  sessions restées bloquées sur un statut d'exécution (`running`,
+  `in_progress`, `scanning`, `auditing`, `migrating`, `remediating`) —
+  coupure réseau, fermeture brutale ou plantage — sont **intégralement
+  purgées** (`remediation_log`, `audit_issues`, `scanned_files`, puis
+  `sessions`) pour garantir une base SQLite saine, sans données partielles.
+  La récupération est journalisée et signalée au frontend via
+  `get_recovery_info` (bandeau dismissible). Tests unitaires dédiés
+  (suppression d'une session `running`, conservation des sessions terminées,
+  idempotence).
+- **Suppression d'une session depuis l'Historique** — commande IPC
+  `delete_session(session_id)` en cascade transactionnelle, bouton corbeille
+  par ligne avec confirmation, rafraîchissement automatique et
+  réinitialisation de la sélection si la session supprimée était active.
+- **En-tête figé (« Figer les volets »)** — bandeau supérieur
+  `sticky top-0 z-30 bg-white/95 backdrop-blur` regroupant titre, sélecteur
+  **FR / EN**, bouton **`?` Notes de version**, bloc de lancement et
+  « Suivi du scan » ; le contenu situé en dessous (Historique, audit,
+  remédiation, diagnostic) défile proprement sous cette zone. Commande
+  `get_release_notes()` lisant le présent `README.md` embarqué via
+  `include_str!` ; la modale affiche les notes de version de façon structurée.
+- **Deux pages distinctes par onglets pleine page** —
+  « Audit de conformité & Remédiation » (anomalies SharePoint, fichiers
+  sensibles DLP, simulation Dry-Run, export CSV, application des corrections)
+  et « Diagnostic & Préconisations » (KPIs ROT, profondeur, dossiers
+  fourre-tout, branches racines, recommandations).
+- **Indicateur d'activité temps réel de l'analyse organisationnelle** —
+  événements Tauri `org-analysis-progress` émis depuis `org_analyzer.rs`
+  (étape courante : métriques ROT, vérification SHA-256 des doublons,
+  profondeur, préconisations ; pourcentage et compteur de fichiers) ;
+  barre de progression animée + spinner + libellé dynamique côté frontend.
+- **Bulles d'aide pédagogiques généralisées** — composant réutilisable
+  `HelpTooltip` (infobulle clampée dans le viewport) et textes FR/EN sur :
+  ROT (Redundant / Obsolete / Trivial et volume récupérable), sensibilité
+  `R` / `C` (Restreint NIR/santé, Confidentiel IBAN/paie/RH), volume utile
+  vs volume brut, profondeur d'arborescence (≥ 5 niveaux), dossiers
+  fourre-tout, statuts d'audit SharePoint (`Ready`, `NameCorrected`,
+  `PathTooLong`, `Blocked`) et modes de remédiation (copie assainie vs
+  renommage sur place).
+- **Visualisations « Diagnostic » enrichies** (CSS pur, sans dépendance) :
+  jauge empilée du volume (utile / doublons / obsolètes > 5 ans / triviaux),
+  graphique horizontal des Top 10 branches racines (volume en Go, code
+  couleur selon présence de données sensibles R/C) et répartition de la
+  sensibilité RGPD Public / Interne / Confidentiel / Restreint (fichiers et
+  %). Le rapport expose désormais `public_files` / `internal_files`.
+- **Version portée à `1.2.0`** (`package.json`, `src-tauri/Cargo.toml`,
+  `src-tauri/tauri.conf.json`).
+- **Validation** : `cargo clippy --manifest-path src-tauri/Cargo.toml
+  --all-targets -- -D warnings`, `cargo test` (**44 tests** passants) et
+  `npm run build`.
 
 ### v1.1.1 — Alignement strict SharePoint Online & ergonomie UI
 

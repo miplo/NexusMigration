@@ -24,6 +24,10 @@ use remediation_exec::ApplyRemediationReport;
 use sharepoint_audit::{AuditConfig, ComplianceStatus};
 use smb_scanner::{ScanOptions, ScanProgress, ScannedItem, SmbScanner};
 
+/// Notes de version embarquées au build (v1.2.0) : lues depuis le `README.md`
+/// à la racine du projet et exposées au frontend par `get_release_notes`.
+const RELEASE_NOTES: &str = include_str!("../../README.md");
+
 /// Nom du fichier SQLite créé dans `app_data_dir()`.
 const DB_FILE_NAME: &str = "nexus_migrate.db";
 /// Taille des lots insérés en base (transaction) et capacité des canaux de streaming.
@@ -37,13 +41,17 @@ const SCAN_PROGRESS_EVENT: &str = "scan-progress";
 pub struct AppState {
     db: Arc<Mutex<Connection>>,
     cancel_scan: Mutex<Arc<AtomicBool>>,
+    /// Sessions interrompues nettoyées au démarrage (v1.2.0, résilience) :
+    /// exposé au frontend via `get_recovery_info`.
+    recovered_session_ids: Vec<i64>,
 }
 
 impl AppState {
-    fn new(conn: Connection) -> Self {
+    fn new(conn: Connection, recovered_session_ids: Vec<i64>) -> Self {
         Self {
             db: Arc::new(Mutex::new(conn)),
             cancel_scan: Mutex::new(Arc::new(AtomicBool::new(false))),
+            recovered_session_ids,
         }
     }
 
@@ -449,6 +457,53 @@ fn list_sessions(state: State<'_, AppState>) -> Result<Vec<Session>, String> {
     db::list_sessions(&conn).map_err(|e| format!("Échec liste des sessions : {e}"))
 }
 
+/// Supprime une session et toutes ses données associées (v1.2.0) :
+/// `remediation_log`, `audit_issues`, `scanned_files`, puis la ligne dans
+/// `sessions`, dans une seule transaction SQLite.
+///
+/// `session_id` arrive en `String` (contrat IPC du projet) et est converti
+/// en `i64`. Retourne `true` si la session existait et a été supprimée.
+///
+/// # Errors
+/// Erreur si `session_id` n'est pas un entier valide ou si un accès DB échoue.
+#[tauri::command]
+fn delete_session(session_id: String, state: State<'_, AppState>) -> Result<bool, String> {
+    let id: i64 = session_id
+        .parse()
+        .map_err(|_| format!("session_id invalide : {session_id:?}"))?;
+    let mut conn = state
+        .db
+        .lock()
+        .map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+    db::delete_session(&mut conn, id)
+        .map_err(|e| format!("Échec suppression session {id} : {e}"))
+}
+
+/// Retourne les notes de version de l'application (v1.2.0), lues depuis le
+/// `README.md` embarqué au build (`include_str!`) : la modale « ? » du
+/// frontend les affiche telles quelles.
+#[tauri::command]
+fn get_release_notes() -> String {
+    RELEASE_NOTES.to_string()
+}
+
+/// Rapport de récupération au démarrage (v1.2.0, résilience) : nombre et
+/// identifiants des sessions interrompues nettoyées par
+/// `db::recover_interrupted_sessions` dans le `setup`.
+#[derive(Debug, Clone, Serialize)]
+pub struct RecoveryInfo {
+    pub recovered_count: usize,
+    pub recovered_session_ids: Vec<i64>,
+}
+
+#[tauri::command]
+fn get_recovery_info(state: State<'_, AppState>) -> RecoveryInfo {
+    RecoveryInfo {
+        recovered_count: state.recovered_session_ids.len(),
+        recovered_session_ids: state.recovered_session_ids.clone(),
+    }
+}
+
 /// Récupère les anomalies d'audit d'une session.
 ///
 /// `session_id` arrive en `String` (contrat IPC demandé) et est converti en `i64`.
@@ -642,17 +697,58 @@ async fn apply_remediation(
     .map_err(|e| format!("Tâche d'application terminée anormalement : {e}"))?
 }
 
+/// Événement Tauri émis vers la fenêtre pendant l'analyse organisationnelle.
+const ORG_PROGRESS_EVENT: &str = "org-analysis-progress";
+
+/// Payload de l'événement `"org-analysis-progress"` (v1.2.0) : étape
+/// courante + pourcentage global + compteur de fichiers traités. `step` est
+/// un code stable (`metrics` / `duplicates` / `depth` / `recommendations` /
+/// `done`) traduit côté frontend via i18n.
+#[derive(Debug, Clone, Serialize)]
+pub struct OrgAnalysisProgressPayload {
+    pub session_id: i64,
+    pub step: String,
+    pub percent: f64,
+    pub files_processed: i64,
+    pub total_files: i64,
+    pub finished: bool,
+}
+
 /// Étape A : diagnostic organisationnel (ROT, profondeur, préconisations).
 /// Exécuté en `spawn_blocking` avec verrou DB bref (lecture des agrégats).
+/// Émet des événements `"org-analysis-progress"` pendant le calcul (canal
+/// fermé → callback ignoré silencieusement) pour alimenter l'indicateur
+/// d'activité temps réel du frontend.
 #[tauri::command]
 async fn analyze_organization(
     session_id: String,
+    window: tauri::Window,
     state: State<'_, AppState>,
 ) -> Result<crate::org_analyzer::OrgDiagnosticReport, String> {
     let db = state.db_arc();
     tokio::task::spawn_blocking(move || {
+        let (progress_tx, progress_rx) =
+            std::sync::mpsc::sync_channel::<crate::org_analyzer::OrgAnalysisProgress>(32);
+        let forwarder = std::thread::spawn(move || {
+            while let Ok(progress) = progress_rx.recv() {
+                let _ = window.emit(
+                    ORG_PROGRESS_EVENT,
+                    OrgAnalysisProgressPayload {
+                        session_id: progress.session_id,
+                        step: progress.step.as_str().to_string(),
+                        percent: progress.percent,
+                        files_processed: progress.files_processed,
+                        total_files: progress.total_files,
+                        finished: progress.finished,
+                    },
+                );
+            }
+        });
         let conn = db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
-        crate::org_analyzer::analyze_session_organization(&conn, &session_id)
+        let result = crate::org_analyzer::analyze_session_organization(&conn, &session_id, &progress_tx);
+        drop(progress_tx);
+        let _ = forwarder.join();
+        result
     })
     .await
     .map_err(|e| format!("Tâche d'analyse organisationnelle terminée anormalement : {e}"))?
@@ -669,15 +765,41 @@ pub fn run() {
             let db_path_str = db_path
                 .to_str()
                 .ok_or_else(|| format!("Chemin de base invalide : {}", db_path.display()))?;
-            let conn = db::init_db(db_path_str)
+            let mut conn = db::init_db(db_path_str)
                 .map_err(|e| format!("Échec initialisation DB ({}): {e}", db_path.display()))?;
-            app.manage(AppState::new(conn));
+            // Résilience v1.2.0 : purge transactionnelle des sessions
+            // interrompues (coupure réseau, fermeture brutale, plantage)
+            // avant tout usage de la base. Un échec de récupération est
+            // journalisé mais ne bloque pas le démarrage.
+            let recovered_session_ids =
+                match db::recover_interrupted_sessions(&mut conn) {
+                    Ok(ids) => {
+                        if !ids.is_empty() {
+                            eprintln!(
+                                "[NexusMigrate] Récupération v1.2.0 : {} session(s) interrompue(s) \
+                                 nettoyée(s) au démarrage : {ids:?}",
+                                ids.len()
+                            );
+                        }
+                        ids
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[NexusMigrate] Échec de la récupération des sessions interrompues : {e}"
+                        );
+                        Vec::new()
+                    }
+                };
+            app.manage(AppState::new(conn, recovered_session_ids));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             start_scan,
             cancel_scan,
             list_sessions,
+            delete_session,
+            get_release_notes,
+            get_recovery_info,
             list_sensitive_files,
             get_audit_issues,
             preview_remediation,
