@@ -1,4 +1,5 @@
 mod db;
+mod remediation_exec;
 mod remediator;
 mod sharepoint_audit;
 mod smb_scanner;
@@ -14,9 +15,10 @@ use tokio::sync::mpsc;
 
 use db::{
     AuditIssue as DbAuditIssue, AuditIssueType as DbAuditIssueType,
-    AuditStatus as DbAuditStatus, IssueSeverity as DbIssueSeverity, ScannedFile, Session,
-    SessionStatus,
+    AuditStatus as DbAuditStatus, IssueSeverity as DbIssueSeverity, RemediationMode, ScannedFile,
+    Session, SessionStatus,
 };
+use remediation_exec::ApplyRemediationReport;
 use sharepoint_audit::{AuditConfig, ComplianceStatus};
 use smb_scanner::{ScanOptions, ScanProgress, ScannedItem, SmbScanner};
 
@@ -31,16 +33,21 @@ const SCAN_PROGRESS_EVENT: &str = "scan-progress";
 /// connexion SQLite unique (protégée par `Mutex`, `rusqlite::Connection` n'est pas `Sync`)
 /// et drapeau d'annulation du scan en cours.
 pub struct AppState {
-    db: Mutex<Connection>,
+    db: Arc<Mutex<Connection>>,
     cancel_scan: Mutex<Arc<AtomicBool>>,
 }
 
 impl AppState {
     fn new(conn: Connection) -> Self {
         Self {
-            db: Mutex::new(conn),
+            db: Arc::new(Mutex::new(conn)),
             cancel_scan: Mutex::new(Arc::new(AtomicBool::new(false))),
         }
+    }
+
+    /// Clone du `Arc<Mutex<Connection>>` (à passer à un thread bloquant).
+    fn db_arc(&self) -> Arc<Mutex<Connection>> {
+        Arc::clone(&self.db)
     }
 
     /// Clone du `Arc<AtomicBool>` d'annulation (à passer au scanner).
@@ -523,6 +530,90 @@ fn preview_remediation(
     Ok(issues)
 }
 
+/// Exporte le rapport d'audit et le plan de remédiation d'une session en CSV
+/// (UTF-8 avec BOM, compatible Excel) vers `output_path`.
+/// Colonnes : `relative_path,proposed_path,audit_status,issue_type,severity,message`.
+///
+/// `session_id` arrive en `String` (contrat IPC du Lot 3) et est converti en `i64`.
+/// Retourne le nombre de lignes de données écrites.
+///
+/// # Errors
+/// Erreur si `session_id` est invalide, si la session est introuvable ou si
+/// l'écriture du fichier échoue.
+#[tauri::command]
+fn export_audit_csv(
+    session_id: String,
+    output_path: String,
+    state: State<'_, AppState>,
+) -> Result<usize, String> {
+    let id: i64 = session_id
+        .parse()
+        .map_err(|_| format!("session_id invalide : {session_id:?}"))?;
+    if output_path.trim().is_empty() {
+        return Err("Chemin de sortie vide.".to_string());
+    }
+    let conn = state.db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+    remediation_exec::export_audit_csv_to_file(&conn, id, std::path::Path::new(&output_path))
+}
+
+/// Applique les corrections proposées (Lot 3) : copie assainie vers
+/// `target_dir` (`mode = "copy"`) ou renommage sur place
+/// (`mode = "rename_in_place"`), sans écrasement silencieux.
+///
+/// Long et potentiellement bloquant (E/S disque / SMB) : exécuté via
+/// `spawn_blocking` pour ne pas obstruer le runtime async. Le verrou DB
+/// n'est tenu que brièvement (lecture session/fichiers, journalisation
+/// par fichier) et jamais pendant les copies/renommages.
+///
+/// # Errors
+/// Erreur si `session_id`/`mode` sont invalides, si la combinaison
+/// mode/`target_dir` est incohérente, si la session est introuvable ou si
+/// un accès DB échoue. Les erreurs par fichier sont rapportées dans le
+/// bilan (`failed_count`, messages) et journalisées, sans interrompre le lot.
+#[tauri::command]
+async fn apply_remediation(
+    session_id: String,
+    mode: String,
+    target_dir: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<ApplyRemediationReport, String> {
+    let id: i64 = session_id
+        .parse()
+        .map_err(|_| format!("session_id invalide : {session_id:?}"))?;
+    let mode = match mode.as_str() {
+        "copy" => RemediationMode::Copy,
+        "rename_in_place" => RemediationMode::RenameInPlace,
+        other => return Err(format!("mode de remédiation invalide : {other:?}")),
+    };
+    let target = match mode {
+        RemediationMode::Copy => {
+            let dir = target_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Un répertoire cible est requis en mode copie.".to_string())?;
+            Some(std::path::PathBuf::from(dir))
+        }
+        RemediationMode::RenameInPlace => {
+            if target_dir.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                return Err(
+                    "Le mode rename_in_place ne prend pas de répertoire cible.".to_string(),
+                );
+            }
+            None
+        }
+    };
+
+    // Lecture session/fichiers sous verrou bref, exécution disque hors
+    // verrou dans spawn_blocking, journalisation par fichier (verrou bref).
+    let db = state.db_arc();
+    tokio::task::spawn_blocking(move || {
+        remediation_exec::apply_remediation_for_session(&db, id, mode, target.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Tâche d'application terminée anormalement : {e}"))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -544,7 +635,9 @@ pub fn run() {
             cancel_scan,
             list_sessions,
             get_audit_issues,
-            preview_remediation
+            preview_remediation,
+            export_audit_csv,
+            apply_remediation
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

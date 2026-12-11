@@ -1,7 +1,124 @@
-# Tauri + React + Typescript
+﻿# NexusMigration — v1.0.0
 
-This template should help get you started developing with Tauri, React and Typescript in Vite.
+**NexusMigration** (par SYNÍR Studio) est une application bureautique Windows
+(Tauri v2 · Rust · React 19 · TypeScript) dédiée à l'**audit de partages de
+fichiers SMB** et à la **préparation de la migration vers Microsoft
+SharePoint Online**, selon la philosophie « Audit avant Transfert » du cahier
+des charges (`CDC.md`) : aucun fichier n'est poussé vers SharePoint sans
+avoir été préalablement analysé, vérifié contre les contraintes techniques
+de Microsoft 365 et corrigé/validé via une étape de pré-contrôle.
 
-## Recommended IDE Setup
+> La v1.0.0 livre le périmètre **scan SMB/local → audit SharePoint →
+> simulation de renommage (Dry-Run) → application sécurisée → export CSV**.
+> Le transfert effectif vers SharePoint (Entra ID / Microsoft Graph, lots
+> ultérieurs du CDC) n'est volontairement **pas** inclus dans cette version.
 
-- [VS Code](https://code.visualstudio.com/) + [Tauri](https://marketplace.visualstudio.com/items?itemName=tauri-apps.tauri-vscode) + [rust-analyzer](https://marketplace.visualstudio.com/items?itemName=rust-lang.rust-analyzer)
+## Fonctionnalités livrées (v1.0.0)
+
+- **Scan SMB / local** — parcours récursif haute performance d'un chemin UNC
+  (`\\serveur\partage\dossier`) ou d'un dossier local, avec exclusions par
+  motifs (`~$*`, `Thumbs.db`, `.DS_Store`, `*.tmp`), suivi en temps réel
+  (fichiers, dossiers, volume, erreurs, anomalies) et annulation propre.
+  Les fichiers et leurs anomalies sont persistés en SQLite par lots
+  transactionnels.
+- **Audit SharePoint par segment** — chaque élément est contrôlé segment par
+  segment (dossiers + fichier) : caractères interdits
+  (`~ " # % & * : < > ? / \ { | }`), noms réservés Windows/SharePoint
+  (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`, `_vti_`, `desktop.ini`,
+  `forms`), espaces/points finaux, et longueur du chemin relatif projeté
+  (**> 400 caractères**). Statuts : `ready`, `name_fixed`, `path_too_long`,
+  `blocked`, `excluded`, `empty_file`, `reserved_name`, `invalid_chars`,
+  `max_size_exceeded`.
+- **Simulation de renommage avec résolution de collisions (Dry-Run)** —
+  nettoyage automatique : caractères interdits remplacés par `_`, espaces et
+  points finaux supprimés, noms réservés préfixés par `_`, troncature
+  intelligente à 400 caractères préservant l'extension, et suffixes
+  `_1`, `_2`, … en cas de collision (comparaison insensible à la casse).
+  Règles littérales `RenameRule` appliquées dans l'ordre `priority, id`
+  (les règles regex sont ignorées faute de dépendance `regex` en v1).
+- **Application sécurisée des corrections** — deux modes, toujours après
+  confirmation explicite dans l'interface :
+  - **Copie assainie** vers un répertoire cible, sous le chemin proposé ;
+  - **Renommage sur place** sous le chemin proposé.
+
+  Aucun écrasement silencieux : une destination déjà existante (ou déjà
+  planifiée dans le lot) est refusée sur le champ, les sources absentes et
+  les traversées de répertoire (`..`) sont rejetées, et chaque tentative —
+  succès comme échec — est **journalisée en base** (`remediation_log`) avec
+  un bilan par fichier (appliquées / ignorées / échouées) affiché à
+  l'utilisateur. Une erreur sur un fichier n'interrompt jamais le lot.
+- **Export CSV du rapport d'audit et du plan de remédiation** — commande
+  `export_audit_csv(session_id, output_path)`, colonnes
+  `relative_path,proposed_path,audit_status,issue_type,severity,message`,
+  **UTF-8 avec BOM** (compatibilité Excel) et échappement RFC 4180 des
+  champs (virgules, guillemets, sauts de ligne).
+
+## Interface
+
+- Bilingue **FR / EN** via `i18next` (`src/locales/fr.json`, `en.json`),
+  français par défaut, aucun texte figé en dur dans les composants.
+- Sections : source SMB/local + suivi du scan, historique des sessions
+  (SQLite), anomalies d'audit, simulation des corrections, export CSV et
+  application des corrections avec modale de confirmation et bilan
+  d'exécution détaillé.
+
+## Installation & développement
+
+Prérequis : Node.js, Rust (MSVC), WebView2 (Windows 10/11).
+
+```bash
+npm install
+npm run tauri dev      # application desktop en développement
+npm run build          # build frontend (typecheck + Vite)
+npm run tauri build    # exécutable / installeur NSIS Windows
+```
+
+Contrôles qualité (CDC §5) :
+
+```bash
+npm run build
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path src-tauri/Cargo.toml
+```
+
+Base locale : fichier SQLite `nexus_migrate.db` créé dans le répertoire de
+données de l'application (`app_data_dir`), tables `sessions`,
+`scanned_files`, `audit_issues`, `rename_rules`, `sharepoint_mappings`,
+`remediation_log`.
+
+## Notes de version
+
+### v1.0.0 (Lot 3 — finalisation)
+
+- Export CSV du rapport d'audit/plan de remédiation
+  (`export_audit_csv`, UTF-8+BOM, Excel).
+- Exécution sécurisée des renommages/copies conformes
+  (`apply_remediation`, modes copie / renommage sur place, journalisation
+  `remediation_log`, gestion d'erreur par fichier, anti-écrasement).
+- Actions « Exporter en CSV » et « Appliquer les corrections » (confirmation
+  explicite + bilan) dans l'interface, traduites FR/EN.
+- Tests unitaires : export CSV (BOM, en-tête, échappement, erreurs de
+  session/écriture) et application copie/renommage sur répertoires
+  temporaires (anti-écrasement, erreur par fichier, journal).
+- Version du projet portée à **`1.0.0`** (`package.json`,
+  `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`).
+
+### Périmètre antérieur repris en v1.0.0
+
+- **Lot 1** — socle Tauri v2, UI bilingue, scanner SMB, audit SharePoint par
+  segment, persistance SQLite, commandes IPC de scan/session/anomalies.
+- **Lot 2** — moteur de remédiation et simulation Dry-Run
+  (`preview_remediation`) : sanitisation, troncature 400 caractères,
+  résolution de collisions.
+
+## Limites connues (v1.0.0)
+
+- Pas encore de transfert SharePoint (Entra ID / Graph API) : l'application
+  prépare et assainit les fichiers localement pour une migration ultérieure.
+- Les règles regex `RenameRule` sont ignorées (seules les règles littérales
+  sont appliquées) ; l'écran de mapping Source → SharePoint reste à venir.
+- L'assainissement d'un segment ne remplace pas les caractères `?` / `\` au
+  niveau du système de fichiers Windows (impossibles à créer sur disque) :
+  ils sont traités comme séparateurs/interdits par l'audit et reconstruits
+  par segments lors de l'exécution.
+## Interface

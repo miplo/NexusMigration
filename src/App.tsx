@@ -2,7 +2,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useTranslation } from "react-i18next";
-import type { AuditIssue, Session } from "./types/migration";
+import type {
+  ApplyRemediationReport,
+  AuditIssue,
+  RemediationMode,
+  Session,
+} from "./types/migration";
 
 /** Payload de l'événement `scan-progress` (`ScanProgressPayload` Rust, lib.rs). */
 interface ScanProgressPayload {
@@ -53,6 +58,13 @@ function App() {
   const [loadingIssues, setLoadingIssues] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [exportCsvPath, setExportCsvPath] = useState("");
+  const [exportSuccess, setExportSuccess] = useState<string | null>(null);
+  const [applyMode, setApplyMode] = useState<RemediationMode>("copy");
+  const [applyTargetDir, setApplyTargetDir] = useState("");
+  const [confirmApplyOpen, setConfirmApplyOpen] = useState(false);
+  const [isApplying, setIsApplying] = useState(false);
+  const [applyReport, setApplyReport] = useState<ApplyRemediationReport | null>(null);
   const scanningRef = useRef(false);
   const lastProgressRef = useRef<ScanProgressPayload | null>(null);
 
@@ -170,6 +182,45 @@ function App() {
       setIssues(data);
     } catch (e) {
       setError(toErrorMessage(e));
+    }
+  }
+
+  async function handleExportCsv() {
+    if (selectedSessionId === null) return;
+    const path = exportCsvPath.trim();
+    if (!path) {
+      setFormError(t("audit.exportCsvPathRequired"));
+      return;
+    }
+    setExportSuccess(null);
+    setError(null);
+    try {
+      const count = await invoke<number>("export_audit_csv", {
+        sessionId: String(selectedSessionId),
+        outputPath: path,
+      });
+      setExportSuccess(t("audit.exportCsvSuccess", { count, path }));
+    } catch (e) {
+      setError(toErrorMessage(e));
+    }
+  }
+
+  async function handleConfirmApply() {
+    if (selectedSessionId === null) return;
+    setConfirmApplyOpen(false);
+    setError(null);
+    setIsApplying(true);
+    try {
+      const report = await invoke<ApplyRemediationReport>("apply_remediation", {
+        sessionId: String(selectedSessionId),
+        mode: applyMode,
+        targetDir: applyMode === "copy" ? applyTargetDir.trim() || null : null,
+      });
+      setApplyReport(report);
+    } catch (e) {
+      setError(toErrorMessage(e));
+    } finally {
+      setIsApplying(false);
     }
   }
 
@@ -321,15 +372,118 @@ function App() {
         <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
           <div className="flex items-center justify-between">
             <h2 className="text-base font-semibold">{t("audit.title")}</h2>
-            <button
-              type="button"
-              onClick={() => void handlePreviewRemediation()}
-              disabled={selectedSessionId === null || loadingIssues}
-              className="rounded-lg bg-neutral-900 px-4 py-1.5 text-sm font-medium text-white hover:bg-neutral-700 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {t("audit.previewRemediation")}
-            </button>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => void handlePreviewRemediation()}
+                disabled={selectedSessionId === null || loadingIssues}
+                className="rounded-lg bg-neutral-900 px-4 py-1.5 text-sm font-medium text-white hover:bg-neutral-700 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {t("audit.previewRemediation")}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setExportSuccess(null);
+                  void handleExportCsv();
+                }}
+                disabled={selectedSessionId === null || isApplying}
+                className="rounded-lg border border-neutral-300 bg-white px-4 py-1.5 text-sm font-medium hover:bg-neutral-100 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {t("audit.exportCsv")}
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmApplyOpen(true)}
+                disabled={selectedSessionId === null || isApplying}
+                className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-1.5 text-sm font-medium text-amber-900 hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {t("audit.applyRemediation")}
+              </button>
+            </div>
           </div>
+          <div className="mt-4 grid gap-3 md:grid-cols-3">
+            <div>
+              <label htmlFor="export-csv-path" className="mb-1 block text-sm text-neutral-600">
+                {t("audit.exportCsvPathLabel")}
+              </label>
+              <input
+                id="export-csv-path"
+                type="text"
+                value={exportCsvPath}
+                onChange={(e) => setExportCsvPath(e.currentTarget.value)}
+                placeholder={t("audit.exportCsvPathPlaceholder")}
+                disabled={selectedSessionId === null}
+                className="w-full rounded-lg border border-neutral-300 px-3 py-1.5 text-sm outline-none focus:border-neutral-500 disabled:bg-neutral-100"
+              />
+            </div>
+            <div>
+              <label htmlFor="apply-mode" className="mb-1 block text-sm text-neutral-600">
+                {t("audit.applyModeLabel")}
+              </label>
+              <select
+                id="apply-mode"
+                value={applyMode}
+                onChange={(e) => setApplyMode(e.currentTarget.value as RemediationMode)}
+                disabled={selectedSessionId === null || isApplying}
+                className="w-full rounded-lg border border-neutral-300 px-3 py-1.5 text-sm outline-none focus:border-neutral-500 disabled:bg-neutral-100"
+              >
+                <option value="copy">{t("audit.applyModeCopy")}</option>
+                <option value="rename_in_place">{t("audit.applyModeRename")}</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="apply-target" className="mb-1 block text-sm text-neutral-600">
+                {t("audit.applyTargetLabel")}
+              </label>
+              <input
+                id="apply-target"
+                type="text"
+                value={applyTargetDir}
+                onChange={(e) => setApplyTargetDir(e.currentTarget.value)}
+                placeholder={t("audit.applyTargetPlaceholder")}
+                disabled={selectedSessionId === null || applyMode !== "copy" || isApplying}
+                className="w-full rounded-lg border border-neutral-300 px-3 py-1.5 text-sm outline-none focus:border-neutral-500 disabled:bg-neutral-100"
+              />
+            </div>
+          </div>
+          {exportSuccess ? (
+            <p className="mt-3 rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-700">
+              {exportSuccess}
+            </p>
+          ) : null}
+          {applyReport ? (
+            <div className="mt-4 rounded-lg border border-neutral-200 bg-neutral-50 p-3">
+              <h3 className="text-sm font-semibold">{t("audit.applyResultTitle")}</h3>
+              <p className="mt-1 text-sm text-neutral-600">
+                {t("audit.applyResultApplied")} : {applyReport.applied_count} ·{" "}
+                {t("audit.applyResultSkipped")} : {applyReport.skipped_count} ·{" "}
+                {t("audit.applyResultFailed")} : {applyReport.failed_count}
+              </p>
+              {applyReport.outcomes.length > 0 ? (
+                <ul className="mt-2 max-h-48 space-y-1 overflow-y-auto text-xs text-neutral-700">
+                  {applyReport.outcomes.map((outcome) => (
+                    <li key={outcome.file_id} className="flex flex-wrap gap-x-2">
+                      <span className="font-medium">
+                        {outcome.status === "applied"
+                          ? t("audit.applyResultStatusApplied")
+                          : outcome.status === "skipped"
+                            ? t("audit.applyResultStatusSkipped")
+                            : t("audit.applyResultStatusFailed")}
+                      </span>
+                      <span title={outcome.destination_path ?? outcome.proposed_path ?? outcome.relative_path}>
+                        {outcome.relative_path}
+                        {outcome.proposed_path && outcome.proposed_path !== outcome.relative_path
+                          ? ` → ${outcome.proposed_path}`
+                          : ""}
+                      </span>
+                      {outcome.message ? <span className="text-neutral-500">({outcome.message})</span> : null}
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+            </div>
+          ) : null}
           {selectedSessionId === null ? (
             <p className="mt-3 text-sm text-neutral-500">{t("audit.selectSession")}</p>
           ) : loadingIssues ? (
@@ -370,6 +524,47 @@ function App() {
           )}
         </section>
       </div>
+
+      {confirmApplyOpen ? (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="apply-confirm-title"
+        >
+          <div className="w-full max-w-md rounded-xl bg-white p-5 shadow-lg">
+            <h2 id="apply-confirm-title" className="text-base font-semibold">
+              {t("audit.applyConfirmTitle")}
+            </h2>
+            <p className="mt-2 text-sm text-neutral-600">
+              {t("audit.applyConfirmMessage", {
+                mode:
+                  applyMode === "copy"
+                    ? t("audit.applyModeCopy")
+                    : t("audit.applyModeRename"),
+              })}
+            </p>
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmApplyOpen(false)}
+                disabled={isApplying}
+                className="rounded-lg border border-neutral-300 px-4 py-2 text-sm font-medium hover:bg-neutral-100 disabled:opacity-50"
+              >
+                {t("audit.applyCancel")}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmApply()}
+                disabled={isApplying}
+                className="rounded-lg bg-amber-600 px-4 py-2 text-sm font-medium text-white hover:bg-amber-700 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {t("audit.applyConfirm")}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </main>
   );
 }

@@ -158,6 +158,40 @@ pub struct RenameRule {
     pub created_at: DateTime<Utc>,
 }
 
+/// Mode d'exécution d'une remédiation (Lot 3, CDC §3 Module 3) :
+/// copie assainie vers un répertoire cible, ou renommage sur place.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RemediationMode {
+    Copy,
+    RenameInPlace,
+}
+
+/// Statut d'exécution d'un fichier dans le journal de remédiation (Lot 3).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RemediationStatus {
+    Applied,
+    Skipped,
+    Failed,
+}
+
+/// Une ligne du journal d'exécution (`remediation_log`, Lot 3) : trace
+/// horodatée de chaque renommage/copie tenté, succès comme échec.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemediationLogEntry {
+    pub id: i64,
+    pub session_id: i64,
+    pub file_id: Option<i64>,
+    pub relative_path: String,
+    pub proposed_path: Option<String>,
+    pub destination_path: Option<String>,
+    pub mode: RemediationMode,
+    pub status: RemediationStatus,
+    pub message: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 // API Lot 3/4 (mapping source → SharePoint) : schéma et types déjà en place.
 #[allow(dead_code)]
@@ -246,6 +280,19 @@ CREATE TABLE IF NOT EXISTS sharepoint_mappings (
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_mappings_session ON sharepoint_mappings(session_id);
+CREATE TABLE IF NOT EXISTS remediation_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    file_id INTEGER REFERENCES scanned_files(id) ON DELETE CASCADE,
+    relative_path TEXT NOT NULL,
+    proposed_path TEXT,
+    destination_path TEXT,
+    mode TEXT NOT NULL,
+    status TEXT NOT NULL,
+    message TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_remediation_log_session ON remediation_log(session_id);
 CREATE TRIGGER IF NOT EXISTS update_sessions_updated_at
 AFTER UPDATE ON sessions
 BEGIN
@@ -643,6 +690,150 @@ pub fn insert_rename_rule(conn: &Connection, rule: &RenameRule) -> DbResult<i64>
     Ok(conn.last_insert_rowid())
 }
 
+/// Ligne d'export CSV (Lot 3) : un fichier audité joint à son anomalie
+/// éventuelle. Les fichiers sans anomalie (`ready`, sans ligne dans
+/// `audit_issues`) apparaissent une fois avec des champs d'anomalie vides.
+#[derive(Debug, Clone)]
+pub struct AuditExportRow {
+    pub relative_path: String,
+    pub proposed_path: Option<String>,
+    pub audit_status: Option<String>,
+    pub issue_type: Option<String>,
+    pub severity: Option<String>,
+    pub message: Option<String>,
+}
+
+/// Toutes les lignes d'export CSV d'une session (audit + plan de
+/// remédiation) : LEFT JOIN `scanned_files` → `audit_issues`, triées par
+/// `relative_path` puis `audit_issues.id` (ordre déterministe).
+pub fn get_audit_export_rows(conn: &Connection, session_id: i64) -> DbResult<Vec<AuditExportRow>> {
+    let has_session: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sessions WHERE id = ?1",
+        params![session_id],
+        |row| row.get(0),
+    )?;
+    if has_session == 0 {
+        return Err(DbError::Migration(format!(
+            "Session introuvable : {session_id}"
+        )));
+    }
+    let mut stmt = conn.prepare(
+        "SELECT sf.relative_path, sf.proposed_path, sf.audit_status,
+                ai.issue_type, ai.severity, ai.message
+         FROM scanned_files sf
+         LEFT JOIN audit_issues ai ON ai.file_id = sf.id
+         WHERE sf.session_id = ?1
+         ORDER BY sf.relative_path, ai.id",
+    )?;
+    let rows: Vec<AuditExportRow> = stmt
+        .query_map(params![session_id], |row| {
+            Ok(AuditExportRow {
+                relative_path: row.get(0)?,
+                proposed_path: row.get(1)?,
+                audit_status: row.get(2)?,
+                issue_type: row.get(3)?,
+                severity: row.get(4)?,
+                message: row.get(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn remediation_mode_as_str(mode: RemediationMode) -> &'static str {
+    match mode {
+        RemediationMode::Copy => "copy",
+        RemediationMode::RenameInPlace => "rename_in_place",
+    }
+}
+
+fn remediation_status_as_str(status: RemediationStatus) -> &'static str {
+    match status {
+        RemediationStatus::Applied => "applied",
+        RemediationStatus::Skipped => "skipped",
+        RemediationStatus::Failed => "failed",
+    }
+}
+
+// API Lot 3 : lecture du journal (tests + futur écran journal d'audit).
+#[allow(dead_code)]
+fn parse_remediation_mode(s: &str) -> DbResult<RemediationMode> {
+    Ok(match s {
+        "copy" => RemediationMode::Copy,
+        "rename_in_place" => RemediationMode::RenameInPlace,
+        _ => return Err(DbError::Migration(format!("Invalid remediation mode: {s}"))),
+    })
+}
+
+#[allow(dead_code)]
+fn parse_remediation_status(s: &str) -> DbResult<RemediationStatus> {
+    Ok(match s {
+        "applied" => RemediationStatus::Applied,
+        "skipped" => RemediationStatus::Skipped,
+        "failed" => RemediationStatus::Failed,
+        _ => return Err(DbError::Migration(format!("Invalid remediation status: {s}"))),
+    })
+}
+
+/// Insère une ligne dans le journal d'exécution (succès comme échec).
+pub fn insert_remediation_log(
+    conn: &Connection,
+    entry: &RemediationLogEntry,
+) -> DbResult<i64> {
+    conn.execute(
+        "INSERT INTO remediation_log (
+            session_id, file_id, relative_path, proposed_path,
+            destination_path, mode, status, message, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            entry.session_id,
+            entry.file_id,
+            entry.relative_path,
+            entry.proposed_path,
+            entry.destination_path,
+            remediation_mode_as_str(entry.mode),
+            remediation_status_as_str(entry.status),
+            entry.message,
+            entry.created_at.to_rfc3339(),
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Journal d'exécution complet d'une session (ordre chronologique).
+// API Lot 3 : lecture du journal (tests + futur écran journal d'audit).
+#[allow(dead_code)]
+pub fn list_remediation_log(
+    conn: &Connection,
+    session_id: i64,
+) -> DbResult<Vec<RemediationLogEntry>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, session_id, file_id, relative_path, proposed_path,
+                destination_path, mode, status, message, created_at
+         FROM remediation_log WHERE session_id = ?1 ORDER BY id",
+    )?;
+    let entries: Vec<RemediationLogEntry> = stmt
+        .query_map(params![session_id], |row| {
+            Ok(RemediationLogEntry {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                file_id: row.get(2)?,
+                relative_path: row.get(3)?,
+                proposed_path: row.get(4)?,
+                destination_path: row.get(5)?,
+                mode: parse_remediation_mode(&row.get::<_, String>(6)?)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
+                status: parse_remediation_status(&row.get::<_, String>(7)?)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
+                message: row.get(8)?,
+                created_at: parse_datetime(&row.get::<_, String>(9)?)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(entries)
+}
+
 fn parse_issue_type(s: &str) -> DbResult<AuditIssueType> {
     Ok(match s {
         "path_too_long" => AuditIssueType::PathTooLong,
@@ -688,6 +879,97 @@ mod tests {
         assert!(tables.contains(&"audit_issues".to_string()));
         assert!(tables.contains(&"rename_rules".to_string()));
         assert!(tables.contains(&"sharepoint_mappings".to_string()));
+        assert!(tables.contains(&"remediation_log".to_string()));
+    }
+
+    #[test]
+    fn test_remediation_log_roundtrip_et_export_rows() {
+        let tmp = NamedTempFile::new().unwrap();
+        let conn = init_db(tmp.path().to_str().unwrap()).unwrap();
+        let session_id = create_session(&conn, "Lot 3", r"C:\src").unwrap();
+        let now = Utc::now();
+        let file = ScannedFile {
+            id: 0,
+            session_id,
+            relative_path: "Doc#1.pdf".to_string(),
+            name: "Doc#1.pdf".to_string(),
+            extension: Some("pdf".to_string()),
+            size_bytes: 3,
+            created_at: now,
+            modified_at: now,
+            accessed_at: None,
+            attributes: FileAttributes::None,
+            audit_status: None,
+            audit_details: None,
+            proposed_name: None,
+            proposed_path: None,
+        };
+        let file_id = insert_scanned_file(&conn, &file).unwrap();
+        update_file_audit_status(
+            &conn,
+            file_id,
+            AuditStatus::InvalidChars,
+            None,
+            Some("Doc_1.pdf"),
+            Some("Doc_1.pdf"),
+        )
+        .unwrap();
+        insert_audit_issue(
+            &conn,
+            &AuditIssue {
+                id: 0,
+                file_id,
+                relative_path: String::new(),
+                session_id,
+                issue_type: AuditIssueType::InvalidChars,
+                severity: IssueSeverity::Error,
+                message: "Caractère '#' interdit".to_string(),
+                suggested_fix: None,
+                created_at: now,
+            },
+        )
+        .unwrap();
+        let ready = ScannedFile {
+            relative_path: "propre.txt".to_string(),
+            name: "propre.txt".to_string(),
+            ..file.clone()
+        };
+        let ready_id = insert_scanned_file(&conn, &ready).unwrap();
+        update_file_audit_status(&conn, ready_id, AuditStatus::Ready, None, None, None).unwrap();
+
+        let rows = get_audit_export_rows(&conn, session_id).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].relative_path, "Doc#1.pdf");
+        assert_eq!(rows[0].proposed_path.as_deref(), Some("Doc_1.pdf"));
+        assert_eq!(rows[0].audit_status.as_deref(), Some("invalid_chars"));
+        assert_eq!(rows[0].issue_type.as_deref(), Some("invalid_chars"));
+        assert_eq!(rows[0].severity.as_deref(), Some("error"));
+        assert_eq!(rows[1].relative_path, "propre.txt");
+        assert_eq!(rows[1].issue_type, None);
+
+        assert!(get_audit_export_rows(&conn, 999_999).is_err());
+
+        insert_remediation_log(
+            &conn,
+            &RemediationLogEntry {
+                id: 0,
+                session_id,
+                file_id: Some(file_id),
+                relative_path: "Doc#1.pdf".to_string(),
+                proposed_path: Some("Doc_1.pdf".to_string()),
+                destination_path: Some(r"C:\dst\Doc_1.pdf".to_string()),
+                mode: RemediationMode::Copy,
+                status: RemediationStatus::Applied,
+                message: None,
+                created_at: now,
+            },
+        )
+        .unwrap();
+        let log = list_remediation_log(&conn, session_id).unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].mode, RemediationMode::Copy);
+        assert_eq!(log[0].status, RemediationStatus::Applied);
+        assert_eq!(log[0].destination_path.as_deref(), Some(r"C:\dst\Doc_1.pdf"));
     }
 
     #[test]
