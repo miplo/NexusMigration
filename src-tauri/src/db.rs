@@ -1,0 +1,539 @@
+use chrono::{DateTime, NaiveDateTime, Utc};
+use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum DbError {
+    #[error("SQLite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("Migration error: {0}")]
+    Migration(String),
+}
+
+pub type DbResult<T> = Result<T, DbError>;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Session {
+    pub id: i64,
+    pub name: String,
+    pub source_path: String,
+    pub target_site_url: Option<String>,
+    pub target_library: Option<String>,
+    pub target_folder: Option<String>,
+    pub status: SessionStatus,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub completed_at: Option<DateTime<Utc>>,
+    pub total_files: i64,
+    pub total_size_bytes: i64,
+    pub scanned_files: i64,
+    pub scanned_size_bytes: i64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStatus {
+    Pending,
+    Scanning,
+    Scanned,
+    Auditing,
+    Audited,
+    Migrating,
+    Migrated,
+    Failed,
+    Cancelled,
+}
+
+impl SessionStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SessionStatus::Pending => "pending",
+            SessionStatus::Scanning => "scanning",
+            SessionStatus::Scanned => "scanned",
+            SessionStatus::Auditing => "auditing",
+            SessionStatus::Audited => "audited",
+            SessionStatus::Migrating => "migrating",
+            SessionStatus::Migrated => "migrated",
+            SessionStatus::Failed => "failed",
+            SessionStatus::Cancelled => "cancelled",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScannedFile {
+    pub id: i64,
+    pub session_id: i64,
+    pub relative_path: String,
+    pub name: String,
+    pub extension: Option<String>,
+    pub size_bytes: i64,
+    pub created_at: DateTime<Utc>,
+    pub modified_at: DateTime<Utc>,
+    pub accessed_at: Option<DateTime<Utc>>,
+    pub attributes: FileAttributes,
+    pub audit_status: Option<AuditStatus>,
+    pub audit_details: Option<String>,
+    pub proposed_name: Option<String>,
+    pub proposed_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FileAttributes {
+    None = 0,
+    ReadOnly = 1,
+    Hidden = 2,
+    System = 4,
+    Directory = 16,
+    Archive = 32,
+    Temporary = 256,
+    Compressed = 2048,
+    Encrypted = 16384,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditStatus {
+    Ready,
+    NameFixed,
+    PathTooLong,
+    Blocked,
+    Excluded,
+    EmptyFile,
+    ReservedName,
+    InvalidChars,
+    MaxSizeExceeded,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditIssue {
+    pub id: i64,
+    pub file_id: i64,
+    pub session_id: i64,
+    pub issue_type: AuditIssueType,
+    pub severity: IssueSeverity,
+    pub message: String,
+    pub suggested_fix: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditIssueType {
+    PathTooLong,
+    InvalidChars,
+    ReservedName,
+    LeadingTrailingSpaces,
+    TrailingDots,
+    EmptyFile,
+    MaxSizeExceeded,
+    InvalidExtension,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum IssueSeverity {
+    Info,
+    Warning,
+    Error,
+    Critical,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+// API Lot 2 (règles de renommage) : schéma et types déjà en place.
+#[allow(dead_code)]
+pub struct RenameRule {
+    pub id: i64,
+    pub session_id: i64,
+    pub pattern: String,
+    pub replacement: String,
+    pub is_regex: bool,
+    pub priority: i32,
+    pub enabled: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+// API Lot 3/4 (mapping source → SharePoint) : schéma et types déjà en place.
+#[allow(dead_code)]
+pub struct SharePointMapping {
+    pub id: i64,
+    pub session_id: i64,
+    pub source_path: String,
+    pub target_site_url: String,
+    pub target_library: String,
+    pub target_folder: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+pub fn init_db(db_path: &str) -> DbResult<Connection> {
+    let conn = Connection::open(db_path)?;
+    conn.execute_batch(MIGRATIONS)?;
+    Ok(conn)
+}
+
+const MIGRATIONS: &str = r#"
+CREATE TABLE IF NOT EXISTS sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    source_path TEXT NOT NULL,
+    target_site_url TEXT,
+    target_library TEXT,
+    target_folder TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    completed_at TEXT,
+    total_files INTEGER NOT NULL DEFAULT 0,
+    total_size_bytes INTEGER NOT NULL DEFAULT 0,
+    scanned_files INTEGER NOT NULL DEFAULT 0,
+    scanned_size_bytes INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS scanned_files (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    relative_path TEXT NOT NULL,
+    name TEXT NOT NULL,
+    extension TEXT,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    modified_at TEXT NOT NULL,
+    accessed_at TEXT,
+    attributes INTEGER NOT NULL DEFAULT 0,
+    audit_status TEXT,
+    audit_details TEXT,
+    proposed_name TEXT,
+    proposed_path TEXT,
+    UNIQUE(session_id, relative_path)
+);
+CREATE INDEX IF NOT EXISTS idx_scanned_files_session ON scanned_files(session_id);
+CREATE INDEX IF NOT EXISTS idx_scanned_files_audit_status ON scanned_files(audit_status);
+CREATE TABLE IF NOT EXISTS audit_issues (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_id INTEGER NOT NULL REFERENCES scanned_files(id) ON DELETE CASCADE,
+    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    issue_type TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    message TEXT NOT NULL,
+    suggested_fix TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_audit_issues_file ON audit_issues(file_id);
+CREATE INDEX IF NOT EXISTS idx_audit_issues_session ON audit_issues(session_id);
+CREATE TABLE IF NOT EXISTS rename_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    pattern TEXT NOT NULL,
+    replacement TEXT NOT NULL,
+    is_regex INTEGER NOT NULL DEFAULT 0,
+    priority INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_rename_rules_session ON rename_rules(session_id);
+CREATE TABLE IF NOT EXISTS sharepoint_mappings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    source_path TEXT NOT NULL,
+    target_site_url TEXT NOT NULL,
+    target_library TEXT NOT NULL,
+    target_folder TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_mappings_session ON sharepoint_mappings(session_id);
+CREATE TRIGGER IF NOT EXISTS update_sessions_updated_at
+AFTER UPDATE ON sessions
+BEGIN
+    UPDATE sessions SET updated_at = datetime('now') WHERE id = NEW.id;
+END;
+"#;
+
+pub fn create_session(conn: &Connection, name: &str, source_path: &str) -> DbResult<i64> {
+    conn.execute(
+        "INSERT INTO sessions (name, source_path, status) VALUES (?1, ?2, 'pending')",
+        params![name, source_path],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub fn update_session_status(
+    conn: &Connection,
+    session_id: i64,
+    status: SessionStatus,
+) -> DbResult<()> {
+    conn.execute(
+        "UPDATE sessions SET status = ?1, updated_at = datetime('now') WHERE id = ?2",
+        params![status.as_str(), session_id],
+    )?;
+    Ok(())
+}
+
+// API Lot 1 : lecture unitaire (utilisée par les tests et futurs écrans).
+#[allow(dead_code)]
+pub fn get_session(conn: &Connection, session_id: i64) -> DbResult<Option<Session>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, source_path, target_site_url, target_library, target_folder,
+                status, created_at, updated_at, completed_at,
+                total_files, total_size_bytes, scanned_files, scanned_size_bytes
+         FROM sessions WHERE id = ?1",
+    )?;
+    let session = stmt.query_row(params![session_id], map_row_to_session)?;
+    Ok(Some(session))
+}
+
+pub fn list_sessions(conn: &Connection) -> DbResult<Vec<Session>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, source_path, target_site_url, target_library, target_folder,
+                status, created_at, updated_at, completed_at,
+                total_files, total_size_bytes, scanned_files, scanned_size_bytes
+         FROM sessions ORDER BY id",
+    )?;
+    let sessions: Vec<Session> = stmt
+        .query_map([], map_row_to_session)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(sessions)
+}
+
+fn map_row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
+    Ok(Session {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        source_path: row.get(2)?,
+        target_site_url: row.get(3)?,
+        target_library: row.get(4)?,
+        target_folder: row.get(5)?,
+        status: parse_session_status(&row.get::<_, String>(6)?)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
+        created_at: parse_datetime(&row.get::<_, String>(7)?)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
+        updated_at: parse_datetime(&row.get::<_, String>(8)?)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
+        completed_at: row
+            .get::<_, Option<String>>(9)?
+            .map(|s| {
+                parse_datetime(&s).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+            })
+            .transpose()?,
+        total_files: row.get(10)?,
+        total_size_bytes: row.get(11)?,
+        scanned_files: row.get(12)?,
+        scanned_size_bytes: row.get(13)?,
+    })
+}
+
+fn parse_session_status(s: &str) -> DbResult<SessionStatus> {
+    Ok(match s {
+        "pending" => SessionStatus::Pending,
+        "scanning" => SessionStatus::Scanning,
+        "scanned" => SessionStatus::Scanned,
+        "auditing" => SessionStatus::Auditing,
+        "audited" => SessionStatus::Audited,
+        "migrating" => SessionStatus::Migrating,
+        "migrated" => SessionStatus::Migrated,
+        "failed" => SessionStatus::Failed,
+        "cancelled" => SessionStatus::Cancelled,
+        _ => return Err(DbError::Migration(format!("Invalid session status: {}", s))),
+    })
+}
+
+fn parse_datetime(s: &str) -> DbResult<DateTime<Utc>> {
+    // RFC3339 d'abord
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Ok(dt.with_timezone(&Utc));
+    }
+    // Format SQLite datetime('now'): YYYY-MM-DD HH:MM:SS
+    if let Ok(dt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
+        return Ok(dt.and_utc());
+    }
+    Err(DbError::Migration(format!(
+        "Invalid datetime '{}': expected RFC3339 or SQLite datetime",
+        s
+    )))
+}
+
+fn audit_status_as_str(s: AuditStatus) -> &'static str {
+    match s {
+        AuditStatus::Ready => "ready",
+        AuditStatus::NameFixed => "name_fixed",
+        AuditStatus::PathTooLong => "path_too_long",
+        AuditStatus::Blocked => "blocked",
+        AuditStatus::Excluded => "excluded",
+        AuditStatus::EmptyFile => "empty_file",
+        AuditStatus::ReservedName => "reserved_name",
+        AuditStatus::InvalidChars => "invalid_chars",
+        AuditStatus::MaxSizeExceeded => "max_size_exceeded",
+    }
+}
+
+fn issue_type_as_str(t: AuditIssueType) -> &'static str {
+    match t {
+        AuditIssueType::PathTooLong => "path_too_long",
+        AuditIssueType::InvalidChars => "invalid_chars",
+        AuditIssueType::ReservedName => "reserved_name",
+        AuditIssueType::LeadingTrailingSpaces => "leading_trailing_spaces",
+        AuditIssueType::TrailingDots => "trailing_dots",
+        AuditIssueType::EmptyFile => "empty_file",
+        AuditIssueType::MaxSizeExceeded => "max_size_exceeded",
+        AuditIssueType::InvalidExtension => "invalid_extension",
+    }
+}
+
+fn severity_as_str(s: IssueSeverity) -> &'static str {
+    match s {
+        IssueSeverity::Info => "info",
+        IssueSeverity::Warning => "warning",
+        IssueSeverity::Error => "error",
+        IssueSeverity::Critical => "critical",
+    }
+}
+
+pub fn insert_scanned_file(conn: &Connection, file: &ScannedFile) -> DbResult<i64> {
+    conn.execute(
+        "INSERT INTO scanned_files (
+            session_id, relative_path, name, extension, size_bytes,
+            created_at, modified_at, accessed_at, attributes
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            file.session_id,
+            file.relative_path,
+            file.name,
+            file.extension,
+            file.size_bytes,
+            file.created_at.to_rfc3339(),
+            file.modified_at.to_rfc3339(),
+            file.accessed_at.map(|dt| dt.to_rfc3339()),
+            file.attributes as i32,
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub fn update_file_audit_status(
+    conn: &Connection,
+    file_id: i64,
+    status: AuditStatus,
+    details: Option<&str>,
+    proposed_name: Option<&str>,
+    proposed_path: Option<&str>,
+) -> DbResult<()> {
+    conn.execute(
+        "UPDATE scanned_files SET audit_status = ?1, audit_details = ?2,
+         proposed_name = ?3, proposed_path = ?4 WHERE id = ?5",
+        params![
+            audit_status_as_str(status),
+            details,
+            proposed_name,
+            proposed_path,
+            file_id,
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn insert_audit_issue(conn: &Connection, issue: &AuditIssue) -> DbResult<i64> {
+    conn.execute(
+        "INSERT INTO audit_issues (
+            file_id, session_id, issue_type, severity, message, suggested_fix, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            issue.file_id,
+            issue.session_id,
+            issue_type_as_str(issue.issue_type),
+            severity_as_str(issue.severity),
+            issue.message,
+            issue.suggested_fix,
+            issue.created_at.to_rfc3339(),
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub fn get_audit_issues_by_session(
+    conn: &Connection,
+    session_id: i64,
+) -> DbResult<Vec<AuditIssue>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, file_id, session_id, issue_type, severity, message, suggested_fix, created_at
+         FROM audit_issues WHERE session_id = ?1 ORDER BY created_at",
+    )?;
+    let issues = stmt
+        .query_map(params![session_id], |row| {
+            Ok(AuditIssue {
+                id: row.get(0)?,
+                file_id: row.get(1)?,
+                session_id: row.get(2)?,
+                issue_type: parse_issue_type(&row.get::<_, String>(3)?)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
+                severity: parse_severity(&row.get::<_, String>(4)?)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
+                message: row.get(5)?,
+                suggested_fix: row.get(6)?,
+                created_at: parse_datetime(&row.get::<_, String>(7)?)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(issues)
+}
+
+fn parse_issue_type(s: &str) -> DbResult<AuditIssueType> {
+    Ok(match s {
+        "path_too_long" => AuditIssueType::PathTooLong,
+        "invalid_chars" => AuditIssueType::InvalidChars,
+        "reserved_name" => AuditIssueType::ReservedName,
+        "leading_trailing_spaces" => AuditIssueType::LeadingTrailingSpaces,
+        "trailing_dots" => AuditIssueType::TrailingDots,
+        "empty_file" => AuditIssueType::EmptyFile,
+        "max_size_exceeded" => AuditIssueType::MaxSizeExceeded,
+        "invalid_extension" => AuditIssueType::InvalidExtension,
+        _ => return Err(DbError::Migration(format!("Invalid issue type: {}", s))),
+    })
+}
+
+fn parse_severity(s: &str) -> DbResult<IssueSeverity> {
+    Ok(match s {
+        "info" => IssueSeverity::Info,
+        "warning" => IssueSeverity::Warning,
+        "error" => IssueSeverity::Error,
+        "critical" => IssueSeverity::Critical,
+        _ => return Err(DbError::Migration(format!("Invalid severity: {}", s))),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::NamedTempFile;
+
+    #[test]
+    fn test_init_db() {
+        let tmp = NamedTempFile::new().unwrap();
+        let conn = init_db(tmp.path().to_str().unwrap()).unwrap();
+        let tables: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(tables.contains(&"sessions".to_string()));
+        assert!(tables.contains(&"scanned_files".to_string()));
+        assert!(tables.contains(&"audit_issues".to_string()));
+        assert!(tables.contains(&"rename_rules".to_string()));
+        assert!(tables.contains(&"sharepoint_mappings".to_string()));
+    }
+
+    #[test]
+    fn test_create_session() {
+        let tmp = NamedTempFile::new().unwrap();
+        let conn = init_db(tmp.path().to_str().unwrap()).unwrap();
+        let id = create_session(&conn, "Test Session", r"\\SERVER\Share\Folder").unwrap();
+        assert!(id > 0);
+        let session = get_session(&conn, id).unwrap().unwrap();
+        assert_eq!(session.name, "Test Session");
+        assert_eq!(session.source_path, r"\\SERVER\Share\Folder");
+        assert_eq!(session.status, SessionStatus::Pending);
+    }
+}
