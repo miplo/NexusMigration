@@ -13,10 +13,10 @@
 ---
 
 ### 2. STACK TECHNIQUE & ARCHITECTURE DU PROJET
-* **Socle applicatif :** Tauri v2, Rust (édition 2021+), React 19, TypeScript strict, Tailwind CSS v4.
-* **Design System :** Thème clair épuré par défaut (avec bascule mode sombre/système), navigation latérale gauche, cartes d'indicateurs arrondies, tableaux de données lisibles et barre d'état de sécurité en pied de fenêtre.
-* **Persistance locale :** SQLite embarqué (`rusqlite` / `sqlx`) pour stocker l'inventaire des fichiers scannés, les anomalies détectées, les règles de renommage, la file de transfert et les journaux d'audit.
-* **Packaging Windows :** Exécutable natif Windows (`.exe` / installeur NSIS) généré via `npm run tauri build`.
+- **Socle applicatif :** Tauri v2, Rust (édition 2021+), React 19, TypeScript strict, Tailwind CSS v4.
+- **Design System :** Thème clair épuré par défaut (avec bascule mode sombre/système), navigation latérale gauche, cartes d'indicateurs arrondies, tableaux de données lisibles et barre d'état de sécurité en pied de fenêtre.
+- **Persistance locale :** SQLite embarqué (`rusqlite` / `sqlx`) pour stocker l'inventaire des fichiers scannés, les anomalies détectées, les règles de renommage, la file de transfert et les journaux d'audit.
+- **Packaging Windows :** Exécutable natif Windows (`.exe` / installeur NSIS) généré via `npm run tauri build`.
 
 ```text
 NexusMigrate/
@@ -38,13 +38,16 @@ NexusMigrate/
         ├── sharepoint_audit.rs  # Moteur de règles de conformité SharePoint Online
         ├── sanitizer.rs         # Simulation et correction automatique des noms/chemins
         └── graph_client.rs      # Connecteur Microsoft Graph API (Entra ID, upload par blocs)
+```
+
+---
 
 ### 3. PÉRIMÈTRE FONCTIONNEL PAR MODULES
 
 #### Module 1 : Scanner de Sources Réseau (SMB / UNC)
-* Sélection d'un ou plusieurs répertoires sources (lecteur mappé ou chemin UNC `\\SERVEUR\Partage\Dossier`) via le sélecteur natif Windows (`tauri-plugin-dialog`) ou saisie directe.
-* Parcours récursif haute performance (via `walkdir` / `tokio`) avec calcul en temps réel du nombre de dossiers, du nombre de fichiers, du volume total (Mo/Go) et des dates de création/modification.
-* Possibilité d'exclure des motifs (ex. `~$*`, `Thumbs.db`, `.DS_Store`, `*.tmp`) et d'annuler un scan en cours proprement.
+- Sélection d'un ou plusieurs répertoires sources (lecteur mappé ou chemin UNC `\\SERVEUR\Partage\Dossier`) via le sélecteur natif Windows (`tauri-plugin-dialog`) ou saisie directe.
+- Parcours récursif haute performance (via `walkdir` / `tokio`) avec calcul en temps réel du nombre de dossiers, du nombre de fichiers, du volume total (Mo/Go) et des dates de création/modification.
+- Possibilité d'exclure des motifs (ex. `~$*`, `Thumbs.db`, `.DS_Store`, `*.tmp`) et d'annuler un scan en cours proprement.
 
 #### Module 2 : Moteur d'Audit de Compatibilité SharePoint Online
 Analyse automatique de chaque élément inventorié selon les limites officielles de Microsoft SharePoint Online :
@@ -56,18 +59,18 @@ Analyse automatique de chaque élément inventorié selon les limites officielle
 6. **Classification par statut :** `Prêt`, `Nom corrigé` (correction automatique applicable), `Chemin > 400 car.` (nécessite troncature ou réorganisation), `Bloqué / Exclu`.
 
 #### Module 3 : Règles de Remédiation, Mapping & Simulation (« Dry-Run »)
-* **Nettoyage automatique configurable :** Remplacement des caractères interdits par `_` ou `-`, suppression des espaces/points finaux, troncature intelligente des noms trop longs tout en préservant l'extension.
-* **Mapping Source → Cible :** Association d'un dossier SMB source à un site SharePoint, une bibliothèque de documents et un sous-dossier cible.
-* **Mode Simulation (`Dry-Run`) :** Prévisualisation complète des transformations avant tout envoi réseau et export d'un **rapport d'audit détaillé (CSV / PDF)** listant les anomalies détectées et les corrections proposées.
+- **Nettoyage automatique configurable :** Remplacement des caractères interdits par `_` ou `-`, suppression des espaces/points finaux, troncature intelligente des noms trop longs tout en préservant l'extension.
+- **Mapping Source → Cible :** Association d'un dossier SMB source à un site SharePoint, une bibliothèque de documents et un sous-dossier cible.
+- **Mode Simulation (`Dry-Run`) :** Prévisualisation complète des transformations avant tout envoi réseau et export d'un **rapport d'audit détaillé (CSV / PDF)** listant les anomalies détectées et les corrections proposées.
 
 #### Module 4 : Authentification Microsoft Entra ID & Transfert SharePoint (Lot ultérieur)
-* Connexion sécurisée via **Microsoft Entra ID (OAuth2 / App Registration)** avec stockage des secrets dans le Gestionnaire d'identifiants Windows.
-* Exploration des sites SharePoint et bibliothèques de documents disponibles sur le tenant.
-* Transfert résilient par morceaux (*Chunked Upload Session* via Microsoft Graph API) avec gestion des limites de débit (*throttling* HTTP 429 / `Retry-After`), reprise sur erreur, conservation des dates de création/modification d'origine et mode incrémental (*delta* basé sur la date de modification ou l'empreinte).
+- Connexion sécurisée via **Microsoft Entra ID (OAuth2 / App Registration)** avec stockage des secrets dans le Gestionnaire d'identifiants Windows.
+- Exploration des sites SharePoint et bibliothèques de documents disponibles sur le tenant.
+- Transfert résilient par morceaux (*Chunked Upload Session* via Microsoft Graph API) avec gestion des limites de débit (*throttling* HTTP 429 / `Retry-After`), reprise sur erreur, conservation des dates de création/modification d'origine et mode incrémental (*delta* basé sur la date de modification ou l'empreinte).
 
 #### Module 5 : Journal d'Audit & Traçabilité
-* Historique complet des sessions d'analyse et de migration (horodatage, utilisateur, source, cible, statut par fichier, erreurs éventuelles).
-* Filtrage par statut, recherche instantanée (`Ctrl+K`) et export des journaux pour archivage administratif.
+- Historique complet des sessions d'analyse et de migration (horodatage, utilisateur, source, cible, statut par fichier, erreurs éventuelles).
+- Filtrage par statut, recherche instantanée (`Ctrl+K`) et export des journaux pour archivage administratif.
 
 ---
 
