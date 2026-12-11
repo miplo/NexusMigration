@@ -26,23 +26,11 @@ const RESERVED_STEMS: &[&str] = &[
     "_VTI_", "DESKTOP.INI", "FORMS",
 ];
 
-/// Caractères interdits SharePoint + contrôles (le séparateur `/` est géré en amont).
+/// Les 9 caractères officiellement interdits par Microsoft SharePoint Online
+/// (`&`, `#`, `%`, `{`, `}` sont autorisés) + caractères de contrôle.
+/// Les séparateurs `/` et `\` sont gérés en amont (découpage en segments).
 fn is_forbidden(c: char) -> bool {
-    matches!(
-        c,
-        '"' | '#'
-            | '%'
-            | '&'
-            | '*'
-            | ':'
-            | '<'
-            | '>'
-            | '?'
-            | '\\'
-            | '{'
-            | '|'
-            | '}'
-    ) || c.is_control()
+    matches!(c, '"' | '*' | ':' | '<' | '>' | '?' | '\\' | '|') || c.is_control()
 }
 
 /// Découpe un chemin relatif en segments sur `/` ou `\` (segments vides ignorés).
@@ -299,14 +287,28 @@ mod tests {
 
     #[test]
     fn caracteres_interdits_remplaces_par_underscore() {
-        assert_eq!(
-            remediate(r"Doc#1 2026?.pdf"),
-            "Doc_1 2026_.pdf"
-        );
-        // Chaque caractère interdit de la config SharePoint, hors `/` et `\` (séparateurs).
-        for c in ['"', '#', '%', '&', '*', ':', '<', '>', '?', '{', '|', '}'] {
+        // `?` reste interdit ; `#` est désormais autorisé (conservé tel quel).
+        assert_eq!(remediate(r"Doc#1 2026?.pdf"), "Doc#1 2026_.pdf");
+        // Les 7 caractères interdits intra-segment (hors `/` et `\`, séparateurs).
+        for c in ['"', '*', ':', '<', '>', '?', '|'] {
             let input = format!("a{c}b.txt");
             assert_eq!(remediate(&input), "a_b.txt", "caractère {c:?} non remplacé");
+        }
+        // Les caractères de contrôle restent remplacés.
+        assert_eq!(remediate("a\u{1}b.txt"), "a_b.txt");
+    }
+
+    #[test]
+    fn caracteres_autorises_par_sharepoint_conserves() {
+        // `&`, `#`, `%`, `{`, `}` sont autorisés par SharePoint Online :
+        // le remediator ne doit pas les altérer.
+        assert_eq!(
+            remediate("Marché & Contrat_2026.pdf"),
+            "Marché & Contrat_2026.pdf"
+        );
+        for c in ['&', '#', '%', '{', '}'] {
+            let input = format!("a{c}b.txt");
+            assert_eq!(remediate(&input), input, "caractère {c:?} altéré à tort");
         }
     }
 
@@ -345,9 +347,9 @@ mod tests {
     #[test]
     fn collisions_suffixees_incrementalement() {
         let mut paths = vec![
-            "Rapport#2026.pdf".to_string(),
+            "Rapport*2026.pdf".to_string(),
             "Rapport?2026.pdf".to_string(),
-            "Rapport%2026.pdf".to_string(),
+            "Rapport:2026.pdf".to_string(),
         ];
         for p in &mut paths {
             *p = remediate(p);

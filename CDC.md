@@ -52,8 +52,8 @@ NexusMigrate/
 #### Module 2 : Moteur d'Audit de Compatibilité SharePoint Online
 Analyse automatique de chaque élément inventorié selon les limites officielles de Microsoft SharePoint Online :
 1. **Longueur totale du chemin URL :** Détection des chemins dépassant **400 caractères** une fois projetés sur l'URL cible SharePoint (`https://tenant.sharepoint.com/sites/...`).
-2. **Caractères interdits dans les noms de fichiers/dossiers :** Détection de `~ " # % & * : < > ? / \ { | }`.
-3. **Noms et préfixes/suffixes réservés :** Espaces en début ou fin de nom, points en fin de nom, noms réservés Windows/SharePoint (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`, `_vti_`, `desktop.ini`, `forms`).
+2. **Caractères interdits dans les noms de fichiers/dossiers :** Détection des 9 caractères officiellement interdits par Microsoft SharePoint Online — `" * : < > ? / \ |` — ainsi que des caractères de contrôle (signalés au format `U+XXXX`). `&`, `#`, `%`, `{`, `}` sont autorisés nativement et conservés tels quels.
+3. **Noms et préfixes/suffixes réservés :** Espaces en début ou fin de segment et points en début/fin de segment (avertissement `Warning`, statut « Nom corrigé », non bloquants), noms réservés Windows/SharePoint (`CON`, `PRN`, `AUX`, `NUL`, `COM0..9`, `LPT0..9` — `COM0` et `LPT0` inclus — y compris sur le radical avant extension, ex. `CON.txt`, comparaison insensible à la casse, `_vti_`, `desktop.ini`, `forms`).
 4. **Fichiers vides (0 octet) :** Signalement des fichiers de taille nulle (souvent rejetés ou problématiques lors de la synchronisation OneDrive/SharePoint).
 5. **Taille maximale de fichier :** Alerte sur les fichiers dépassant la limite configurée (jusqu'à 250 Go sur SharePoint Online).
 6. **Classification par statut :** `Prêt`, `Nom corrigé` (correction automatique applicable), `Chemin > 400 car.` (nécessite troncature ou réorganisation), `Bloqué / Exclu`.
