@@ -111,6 +111,9 @@ pub enum AuditStatus {
 pub struct AuditIssue {
     pub id: i64,
     pub file_id: i64,
+    /// Chemin relatif du fichier audité (`scanned_files.relative_path`, via JOIN).
+    /// Vide pour les issues créées en mémoire avant insertion (`insert_audit_issue` l'ignore).
+    pub relative_path: String,
     pub session_id: i64,
     pub issue_type: AuditIssueType,
     pub severity: IssueSeverity,
@@ -455,22 +458,25 @@ pub fn get_audit_issues_by_session(
     session_id: i64,
 ) -> DbResult<Vec<AuditIssue>> {
     let mut stmt = conn.prepare(
-        "SELECT id, file_id, session_id, issue_type, severity, message, suggested_fix, created_at
-         FROM audit_issues WHERE session_id = ?1 ORDER BY created_at",
+        "SELECT a.id, a.file_id, sf.relative_path, a.session_id, a.issue_type, a.severity, a.message, a.suggested_fix, a.created_at
+         FROM audit_issues a
+         INNER JOIN scanned_files sf ON a.file_id = sf.id
+         WHERE a.session_id = ?1 ORDER BY a.created_at",
     )?;
     let issues = stmt
         .query_map(params![session_id], |row| {
             Ok(AuditIssue {
                 id: row.get(0)?,
                 file_id: row.get(1)?,
-                session_id: row.get(2)?,
-                issue_type: parse_issue_type(&row.get::<_, String>(3)?)
+                relative_path: row.get(2)?,
+                session_id: row.get(3)?,
+                issue_type: parse_issue_type(&row.get::<_, String>(4)?)
                     .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
-                severity: parse_severity(&row.get::<_, String>(4)?)
+                severity: parse_severity(&row.get::<_, String>(5)?)
                     .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
-                message: row.get(5)?,
-                suggested_fix: row.get(6)?,
-                created_at: parse_datetime(&row.get::<_, String>(7)?)
+                message: row.get(6)?,
+                suggested_fix: row.get(7)?,
+                created_at: parse_datetime(&row.get::<_, String>(8)?)
                     .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
             })
         })?

@@ -104,6 +104,7 @@ export type IssueSeverity = "info" | "warning" | "error" | "critical";
 export interface AuditIssue {
   id: number;
   file_id: number;
+  relative_path: string;
   session_id: number;
   issue_type: AuditIssueType;
   severity: IssueSeverity;
