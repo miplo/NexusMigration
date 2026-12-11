@@ -61,6 +61,49 @@ impl SessionStatus {
     }
 }
 
+/// Niveau de sensibilité DLP/RGPD (100 % local, voir `dlp_scanner`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SensitivityLevel {
+    Public,
+    #[default]
+    Internal,
+    Confidential,
+    Restricted,
+}
+
+impl SensitivityLevel {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SensitivityLevel::Public => "public",
+            SensitivityLevel::Internal => "internal",
+            SensitivityLevel::Confidential => "confidential",
+            SensitivityLevel::Restricted => "restricted",
+        }
+    }
+    /// Rang pour appliquer la priorité la plus haute.
+    pub fn rank(&self) -> u8 {
+        match self {
+            SensitivityLevel::Public => 0,
+            SensitivityLevel::Internal => 1,
+            SensitivityLevel::Confidential => 2,
+            SensitivityLevel::Restricted => 3,
+        }
+    }
+    pub fn max(self, other: Self) -> Self {
+        if other.rank() > self.rank() { other } else { self }
+    }
+}
+
+fn parse_sensitivity_level(s: &str) -> SensitivityLevel {
+    match s {
+        "public" => SensitivityLevel::Public,
+        "confidential" => SensitivityLevel::Confidential,
+        "restricted" => SensitivityLevel::Restricted,
+        _ => SensitivityLevel::Internal,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScannedFile {
     pub id: i64,
@@ -77,6 +120,10 @@ pub struct ScannedFile {
     pub audit_details: Option<String>,
     pub proposed_name: Option<String>,
     pub proposed_path: Option<String>,
+    #[serde(default)]
+    pub sensitivity_level: SensitivityLevel,
+    #[serde(default)]
+    pub sensitivity_reasons: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -114,6 +161,10 @@ pub struct AuditIssue {
     /// Chemin relatif du fichier audité (`scanned_files.relative_path`, via JOIN).
     /// Vide pour les issues créées en mémoire avant insertion (`insert_audit_issue` l'ignore).
     pub relative_path: String,
+    #[serde(default)]
+    pub sensitivity_level: SensitivityLevel,
+    #[serde(default)]
+    pub sensitivity_reasons: Option<String>,
     pub session_id: i64,
     pub issue_type: AuditIssueType,
     pub severity: IssueSeverity,
@@ -208,7 +259,22 @@ pub struct SharePointMapping {
 pub fn init_db(db_path: &str) -> DbResult<Connection> {
     let conn = Connection::open(db_path)?;
     conn.execute_batch(MIGRATIONS)?;
+    ensure_sensitivity_columns(&conn)?;
     Ok(conn)
+}
+
+/// Migration sûre : ajoute les colonnes DLP si absentes sur une base existante.
+fn ensure_sensitivity_columns(conn: &Connection) -> DbResult<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(scanned_files)")?;
+    let cols: Vec<String> = stmt.query_map([], |r| r.get::<_, String>(1))?.filter_map(|r| r.ok()).collect();
+    drop(stmt);
+    if !cols.iter().any(|c| c == "sensitivity_level") {
+        conn.execute("ALTER TABLE scanned_files ADD COLUMN sensitivity_level TEXT NOT NULL DEFAULT 'internal'", [])?;
+    }
+    if !cols.iter().any(|c| c == "sensitivity_reasons") {
+        conn.execute("ALTER TABLE scanned_files ADD COLUMN sensitivity_reasons TEXT", [])?;
+    }
+    Ok(())
 }
 
 const MIGRATIONS: &str = r#"
@@ -243,6 +309,8 @@ CREATE TABLE IF NOT EXISTS scanned_files (
     audit_details TEXT,
     proposed_name TEXT,
     proposed_path TEXT,
+    sensitivity_level TEXT NOT NULL DEFAULT 'internal',
+    sensitivity_reasons TEXT,
     UNIQUE(session_id, relative_path)
 );
 CREATE INDEX IF NOT EXISTS idx_scanned_files_session ON scanned_files(session_id);
@@ -467,8 +535,9 @@ pub fn insert_scanned_file(conn: &Connection, file: &ScannedFile) -> DbResult<i6
     conn.execute(
         "INSERT INTO scanned_files (
             session_id, relative_path, name, extension, size_bytes,
-            created_at, modified_at, accessed_at, attributes
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            created_at, modified_at, accessed_at, attributes,
+            sensitivity_level, sensitivity_reasons
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             file.session_id,
             file.relative_path,
@@ -479,9 +548,31 @@ pub fn insert_scanned_file(conn: &Connection, file: &ScannedFile) -> DbResult<i6
             file.modified_at.to_rfc3339(),
             file.accessed_at.map(|dt| dt.to_rfc3339()),
             file.attributes as i32,
+            file.sensitivity_level.as_str(),
+            file.sensitivity_reasons,
         ],
     )?;
     Ok(conn.last_insert_rowid())
+}
+
+/// Met à jour la classification DLP d'un fichier (catégories uniquement,
+/// jamais de valeur sensible brute). `reasons` jointes par `;` par l'appelant.
+pub fn update_file_sensitivity(
+    conn: &Connection,
+    file_id: i64,
+    level: SensitivityLevel,
+    reasons: &[String],
+) -> DbResult<()> {
+    let joined = if reasons.is_empty() {
+        None
+    } else {
+        Some(reasons.join(";"))
+    };
+    conn.execute(
+        "UPDATE scanned_files SET sensitivity_level = ?1, sensitivity_reasons = ?2 WHERE id = ?3",
+        params![level.as_str(), joined, file_id],
+    )?;
+    Ok(())
 }
 
 pub fn update_file_audit_status(
@@ -529,7 +620,7 @@ pub fn get_audit_issues_by_session(
     session_id: i64,
 ) -> DbResult<Vec<AuditIssue>> {
     let mut stmt = conn.prepare(
-        "SELECT a.id, a.file_id, sf.relative_path, a.session_id, a.issue_type, a.severity, a.message, a.suggested_fix, a.created_at
+        "SELECT a.id, a.file_id, sf.relative_path, a.session_id, a.issue_type, a.severity, a.message, a.suggested_fix, a.created_at, sf.sensitivity_level, sf.sensitivity_reasons
          FROM audit_issues a
          INNER JOIN scanned_files sf ON a.file_id = sf.id
          WHERE a.session_id = ?1 ORDER BY a.created_at",
@@ -547,6 +638,8 @@ pub fn get_audit_issues_by_session(
                     .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
                 message: row.get(6)?,
                 suggested_fix: row.get(7)?,
+                sensitivity_level: parse_sensitivity_level(&row.get::<_, String>(9).unwrap_or_else(|_| "internal".into())),
+                sensitivity_reasons: row.get(10)?,
                 created_at: parse_datetime(&row.get::<_, String>(8)?)
                     .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
             })
@@ -560,7 +653,8 @@ pub fn list_files_to_remediate(conn: &Connection, session_id: i64) -> DbResult<V
     let mut stmt = conn.prepare(
         "SELECT id, session_id, relative_path, name, extension, size_bytes,
                 created_at, modified_at, accessed_at, attributes,
-                audit_status, audit_details, proposed_name, proposed_path
+                audit_status, audit_details, proposed_name, proposed_path,
+                sensitivity_level, sensitivity_reasons
          FROM scanned_files
          WHERE session_id = ?1 AND audit_status IS NOT NULL AND audit_status != 'ready'
          ORDER BY id",
@@ -631,7 +725,24 @@ fn map_row_to_scanned_file(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScannedF
         audit_details: row.get(11)?,
         proposed_name: row.get(12)?,
         proposed_path: row.get(13)?,
+        sensitivity_level: parse_sensitivity_level(&row.get::<_, String>(14).unwrap_or_else(|_| "internal".into())),
+        sensitivity_reasons: row.get(15)?,
     })
+}
+
+/// Fichiers sensibles (confidential/restricted) d'une session, pour l'UI. Triés par niveau décroissant.
+pub fn list_sensitive_files(conn: &Connection, session_id: i64) -> DbResult<Vec<ScannedFile>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, session_id, relative_path, name, extension, size_bytes,
+                created_at, modified_at, accessed_at, attributes,
+                audit_status, audit_details, proposed_name, proposed_path,
+                sensitivity_level, sensitivity_reasons
+         FROM scanned_files
+         WHERE session_id = ?1 AND sensitivity_level IN ('confidential', 'restricted')
+         ORDER BY CASE sensitivity_level WHEN 'restricted' THEN 0 ELSE 1 END, relative_path",
+    )?;
+    let files: Vec<ScannedFile> = stmt.query_map(params![session_id], map_row_to_scanned_file)?.collect::<Result<Vec<_>, _>>()?;
+    Ok(files)
 }
 
 /// Met à jour uniquement `proposed_name`/`proposed_path` d'un fichier.
@@ -701,6 +812,8 @@ pub struct AuditExportRow {
     pub issue_type: Option<String>,
     pub severity: Option<String>,
     pub message: Option<String>,
+    pub sensitivity_level: String,
+    pub sensitivity_reasons: Option<String>,
 }
 
 /// Toutes les lignes d'export CSV d'une session (audit + plan de
@@ -719,7 +832,8 @@ pub fn get_audit_export_rows(conn: &Connection, session_id: i64) -> DbResult<Vec
     }
     let mut stmt = conn.prepare(
         "SELECT sf.relative_path, sf.proposed_path, sf.audit_status,
-                ai.issue_type, ai.severity, ai.message
+                ai.issue_type, ai.severity, ai.message,
+                sf.sensitivity_level, sf.sensitivity_reasons
          FROM scanned_files sf
          LEFT JOIN audit_issues ai ON ai.file_id = sf.id
          WHERE sf.session_id = ?1
@@ -734,6 +848,8 @@ pub fn get_audit_export_rows(conn: &Connection, session_id: i64) -> DbResult<Vec
                 issue_type: row.get(3)?,
                 severity: row.get(4)?,
                 message: row.get(5)?,
+                sensitivity_level: row.get::<_, String>(6).unwrap_or_else(|_| "internal".into()),
+                sensitivity_reasons: row.get(7)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -903,6 +1019,8 @@ mod tests {
             audit_details: None,
             proposed_name: None,
             proposed_path: None,
+            sensitivity_level: SensitivityLevel::Internal,
+            sensitivity_reasons: None,
         };
         let file_id = insert_scanned_file(&conn, &file).unwrap();
         update_file_audit_status(
@@ -920,6 +1038,8 @@ mod tests {
                 id: 0,
                 file_id,
                 relative_path: String::new(),
+                sensitivity_level: SensitivityLevel::Internal,
+                sensitivity_reasons: None,
                 session_id,
                 issue_type: AuditIssueType::InvalidChars,
                 severity: IssueSeverity::Error,

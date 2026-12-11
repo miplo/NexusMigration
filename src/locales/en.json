@@ -20,6 +20,7 @@
     "volume": "Scanned volume",
     "errors": "Errors",
     "issues": "Issues found",
+    "sensitive": "Sensitive files (DLP)",
     "currentPath": "Current path"
   },
   "sessions": {
@@ -65,6 +66,20 @@
     "applyResultStatusSkipped": "Skipped",
     "applyResultStatusFailed": "Failed",
     "none": "—"
+  },
+  "dlp": {
+    "title": "Sensitive data (DLP / GDPR) — local analysis",
+    "empty": "No sensitive file detected.",
+    "selectSession": "Select a session from the history.",
+    "count": "{{count}} sensitive file(s)",
+    "relativePath": "Relative path",
+    "level": "Sensitivity",
+    "reasons": "Reasons (categories)",
+    "public": "Public",
+    "internal": "Internal",
+    "confidential": "Confidential",
+    "restricted": "Restricted",
+    "note": "100% local detection: only categories are stored, never raw values."
   },
   "status": {
     "pending": "Pending",

@@ -68,6 +68,9 @@ export type AuditStatus =
   | "invalid_chars"
   | "max_size_exceeded";
 
+/** `SensitivityLevel` (Rust, DLP) — `#[serde(rename_all = "snake_case")]`. */
+export type SensitivityLevel = "public" | "internal" | "confidential" | "restricted";
+
 /** `ScannedFile` (Rust). */
 export interface ScannedFile {
   id: number;
@@ -84,6 +87,8 @@ export interface ScannedFile {
   audit_details: string | null;
   proposed_name: string | null;
   proposed_path: string | null;
+  sensitivity_level: SensitivityLevel;
+  sensitivity_reasons: string | null;
 }
 
 /** `AuditIssueType` (Rust) — `#[serde(rename_all = "snake_case")]`. */
@@ -105,6 +110,8 @@ export interface AuditIssue {
   id: number;
   file_id: number;
   relative_path: string;
+  sensitivity_level: SensitivityLevel;
+  sensitivity_reasons: string | null;
   session_id: number;
   issue_type: AuditIssueType;
   severity: IssueSeverity;

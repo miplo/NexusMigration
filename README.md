@@ -1,4 +1,4 @@
-﻿# NexusMigration — v1.0.0
+﻿# NexusMigration — v1.1.0
 
 **NexusMigration** (par SYNÍR Studio) est une application bureautique Windows
 (Tauri v2 · Rust · React 19 · TypeScript) dédiée à l'**audit de partages de
@@ -13,7 +13,18 @@ de Microsoft 365 et corrigé/validé via une étape de pré-contrôle.
 > Le transfert effectif vers SharePoint (Entra ID / Microsoft Graph, lots
 > ultérieurs du CDC) n'est volontairement **pas** inclus dans cette version.
 
-## Fonctionnalités livrées (v1.0.0)
+## Fonctionnalités livrées (v1.1.0)
+
+- **DLP / RGPD 100 % local** (`dlp_scanner.rs`, dépendance `regex = "1"`) —
+  classification de chaque fichier pendant le scan, sans aucun appel réseau :
+  `relative_path` + échantillon de 64 Ko pour les textes légers
+  (`.txt/.csv/.md/.xml/.json/.log` ≤ 512 Ko). Niveaux
+  `public/internal/confidential/restricted` (priorité au plus haut).
+  *Restricted* : NIR français et mots-clés santé/social (arrêt maladie, RQTH…).
+  *Confidential* : IBAN `FR76…`, BIC/bancaire, RH/paie (bulletin de paie,
+  salaire, contrat de travail…). En base : `sensitivity_level` +
+  `sensitivity_reasons` (catégories `;`, jamais la valeur brute), badge
+  rouge/ambre et compteur dans l'UI, colonnes dans le CSV d'audit.
 
 - **Scan SMB / local** — parcours récursif haute performance d'un chemin UNC
   (`\\serveur\partage\dossier`) ou d'un dossier local, avec exclusions par
@@ -87,6 +98,17 @@ données de l'application (`app_data_dir`), tables `sessions`,
 `remediation_log`.
 
 ## Notes de version
+
+### v1.1.0 (DLP/RGPD local)
+
+- Nouveau module `dlp_scanner` hors-ligne (NIR + santé = `restricted` ;
+  IBAN/BIC + RH/paie = `confidential`), 8 tests unitaires.
+- Colonnes `sensitivity_level`/`sensitivity_reasons` sur `scanned_files`
+  (migration `ALTER TABLE` sûre), helper `update_file_sensitivity`,
+  commande `list_sensitive_files`, champs remontés dans anomalies et CSV.
+- UI : badge de sensibilité (rouge/ambre), compteur « fichiers sensibles »,
+  section DLP par session ; traductions FR/EN.
+- Version portée à **`1.1.0`** (`package.json`, `Cargo.toml`, `tauri.conf.json`).
 
 ### v1.0.0 (Lot 3 — finalisation)
 
