@@ -169,3 +169,92 @@ export interface SharePointMapping {
   target_folder: string | null;
   created_at: string;
 }
+
+/** Étape A — `OrgPriority` (Rust). */
+export type OrgPriority = "high" | "medium" | "low";
+/** Étape A — `OrgRecommendationKind` (Rust). */
+export type OrgRecommendationKind = "rot_purge" | "flatten_deep_tree" | "dlp_partition" | "catchall_cleanup" | "deduplicate";
+
+export interface OrgRecommendation {
+  kind: OrgRecommendationKind;
+  priority: OrgPriority;
+  title: string;
+  finding: string;
+  action: string;
+  impact_bytes: number;
+  impact_files: number;
+  details: string[];
+}
+
+export interface RotBreakdown {
+  trivial_files: number;
+  trivial_bytes: number;
+  obsolete_files: number;
+  obsolete_bytes: number;
+  duplicate_groups: number;
+  duplicate_files: number;
+  duplicate_wasted_bytes: number;
+  confirmed_duplicate_groups: number;
+  confirmed_duplicate_wasted_bytes: number;
+  reclaimable_bytes: number;
+  reclaimable_files: number;
+}
+
+export interface DepthHistogram {
+  level_0_2_files: number;
+  level_0_2_bytes: number;
+  level_3_4_files: number;
+  level_3_4_bytes: number;
+  level_5_plus_files: number;
+  level_5_plus_bytes: number;
+}
+
+export interface TopBranch {
+  path: string;
+  file_count: number;
+  total_bytes: number;
+  last_modified_at: string | null;
+  restricted_files: number;
+  confidential_files: number;
+}
+
+/** `CatchallFolder` (Rust, Étape A). */
+
+export interface CatchallFolder {
+  path: string;
+  file_count: number;
+  total_bytes: number;
+}
+
+export interface DuplicateGroup {
+  file_name: string;
+  size_bytes: number;
+  count: number;
+  wasted_bytes: number;
+  confirmed: boolean;
+  paths: string[];
+}
+
+export interface OrgDiagnosticReport {
+  session_id: number;
+  source_path: string;
+  generated_at: string;
+  obsolete_threshold_days: number;
+  total_files: number;
+  total_size_bytes: number;
+  useful_size_bytes: number;
+  rot: RotBreakdown;
+  rot_percent: number;
+  max_depth: number;
+  average_depth: number;
+  depth_histogram: DepthHistogram;
+  deep_files: number;
+  deep_branches: string[];
+  top_branches: TopBranch[];
+  catchall_folders: CatchallFolder[];
+  duplicate_groups: DuplicateGroup[];
+  restricted_files: number;
+  confidential_files: number;
+  sensitive_bytes: number;
+  recommendations: OrgRecommendation[];
+}
