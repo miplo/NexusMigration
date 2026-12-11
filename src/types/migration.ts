@@ -125,6 +125,33 @@ export interface RenameRule {
   created_at: string;
 }
 
+/** `RemediationMode` (Rust, Lot 3) — `#[serde(rename_all = "snake_case")]`. */
+export type RemediationMode = "copy" | "rename_in_place";
+
+/** `RemediationStatus` (Rust, Lot 3). */
+export type RemediationStatus = "applied" | "skipped" | "failed";
+
+/**
+ * `RemediationOutcome` (Rust `remediation_exec::RemediationOutcome`, Lot 3).
+ * Retourné par la commande `apply_remediation` pour chaque fichier traité.
+ */
+export interface RemediationOutcome {
+  file_id: number;
+  relative_path: string;
+  proposed_path: string | null;
+  destination_path: string | null;
+  status: RemediationStatus;
+  message: string | null;
+}
+
+/** `ApplyRemediationReport` (Rust, Lot 3) — bilan complet d'`apply_remediation`. */
+export interface ApplyRemediationReport {
+  outcomes: RemediationOutcome[];
+  applied_count: number;
+  skipped_count: number;
+  failed_count: number;
+}
+
 /** `SharePointMapping` (Rust). */
 export interface SharePointMapping {
   id: number;

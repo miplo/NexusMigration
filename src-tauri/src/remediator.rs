@@ -261,6 +261,13 @@ pub fn generate_proposed_path(
     (proposed_name, proposed_path)
 }
 
+/// Normalise un chemin relatif : segments nettoyés de leurs séparateurs,
+/// joints par `/`, comparaison insensible à la casse côté appelant.
+/// Utilisé pour détecter « proposé == source » indépendamment du séparateur.
+pub fn normalize_path(relative_path: &str) -> String {
+    split_segments(relative_path).join("/")
+}
+
 /// Détecte et résout les collisions selon l'ordre des entrées.
 /// Seuls les chemins cibles en double (insensible à la casse) sont suffixés.
 pub fn resolve_collisions(paths: &mut [String]) {
