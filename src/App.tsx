@@ -2,9 +2,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useTranslation } from "react-i18next";
+import type { TFunction } from "i18next";
 import type {
   ApplyRemediationReport,
   AuditIssue,
+  OrgDiagnosticReport,
   RemediationMode,
   ScannedFile,
   SensitivityLevel,
@@ -184,6 +186,11 @@ function App() {
   const [issuesPageSize, setIssuesPageSize] = useState(100);
   const [dlpPage, setDlpPage] = useState(1);
   const [dlpPageSize, setDlpPageSize] = useState(100);
+  const [orgReport, setOrgReport] = useState<OrgDiagnosticReport | null>(null);
+  const [orgLoading, setOrgLoading] = useState(false);
+  const [orgExportPath, setOrgExportPath] = useState("");
+  const [orgExportSuccess, setOrgExportSuccess] = useState<string | null>(null);
+  const [activeView, setActiveView] = useState<"audit" | "org">("audit");
   const scanningRef = useRef(false);
   const lastProgressRef = useRef<ScanProgressPayload | null>(null);
 
@@ -328,6 +335,32 @@ function App() {
     }
   }
 
+  async function handleAnalyzeOrganization() {
+    if (selectedSessionId === null) return;
+    setOrgReport(null); setOrgLoading(true); setOrgExportSuccess(null); setError(null);
+    try {
+      const data = await invoke<OrgDiagnosticReport>("analyze_organization", { sessionId: String(selectedSessionId) });
+      setOrgReport(data);
+    } catch (e) { setError(toErrorMessage(e)); }
+    finally { setOrgLoading(false); }
+  }
+
+  function handleExportOrg() {
+    if (!orgReport) return;
+    const path = orgExportPath.trim();
+    if (!path) { setFormError(t("org.exportPathRequired")); return; }
+    const isMd = path.toLowerCase().endsWith(".md") || path.toLowerCase().endsWith(".markdown");
+    const content = isMd
+      ? [`# ${t("org.title")}`, "", `- ${t("org.kpiUsefulTitle")}: ${formatBytes(orgReport.useful_size_bytes)} / ${formatBytes(orgReport.total_size_bytes)}`, `- ROT: ${formatBytes(orgReport.rot.reclaimable_bytes)} (${orgReport.rot_percent.toFixed(1)} %)`, `- Depth max: ${orgReport.max_depth} · deep ≥5: ${orgReport.deep_files}`, `- DLP: ${orgReport.restricted_files}R / ${orgReport.confidential_files}C`, "", ...orgReport.recommendations.map((r) => `- [${r.priority}] ${r.title} — ${r.finding}`)].join("\n")
+      : JSON.stringify(orgReport, null, 2);
+    const blob = new Blob([content], { type: isMd ? "text/markdown" : "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = path.split(/[\\/]/).pop() ?? "diagnostic.json"; a.click();
+    URL.revokeObjectURL(url);
+    setOrgExportSuccess(t("org.exportDone", { path }));
+  }
+
   async function handleExportCsv() {
     if (selectedSessionId === null) return;
     const path = exportCsvPath.trim();
@@ -413,6 +446,10 @@ function App() {
         <header>
           <h1 className="text-2xl font-semibold">{t("app.title")}</h1>
           <p className="mt-1 text-sm text-neutral-500">{t("app.subtitle")}</p>
+          <nav className="mt-4 flex gap-2" aria-label={t("org.title")}>
+            <button type="button" onClick={() => setActiveView("audit")} className={`rounded-lg px-3 py-1.5 text-sm font-medium ${activeView === "audit" ? "bg-neutral-900 text-white" : "border border-neutral-300 hover:bg-neutral-100"}`}>{t("audit.title")}</button>
+            <button type="button" onClick={() => setActiveView("org")} className={`rounded-lg px-3 py-1.5 text-sm font-medium ${activeView === "org" ? "bg-neutral-900 text-white" : "border border-neutral-300 hover:bg-neutral-100"}`}>{t("org.title")}</button>
+          </nav>
         </header>
         <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
           <form
@@ -769,6 +806,9 @@ function App() {
         </section>
       </div>
 
+      {activeView === "org" ? (
+        <OrgDiagnosticPanel t={t} selectedSessionId={selectedSessionId} orgReport={orgReport} orgLoading={orgLoading} orgExportPath={orgExportPath} setOrgExportPath={setOrgExportPath} orgExportSuccess={orgExportSuccess} onAnalyze={() => void handleAnalyzeOrganization()} onExport={handleExportOrg} />
+      ) : null}
       {confirmApplyOpen ? (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
@@ -810,6 +850,81 @@ function App() {
         </div>
       ) : null}
     </main>
+  );
+}
+
+interface OrgDiagnosticPanelProps {
+  t: TFunction;
+  selectedSessionId: number | null;
+  orgReport: OrgDiagnosticReport | null;
+  orgLoading: boolean;
+  orgExportPath: string;
+  setOrgExportPath: (v: string) => void;
+  orgExportSuccess: string | null;
+  onAnalyze: () => void;
+  onExport: () => void;
+}
+
+function OrgDiagnosticPanel({ t, selectedSessionId, orgReport, orgLoading, orgExportPath, setOrgExportPath, orgExportSuccess, onAnalyze, onExport }: OrgDiagnosticPanelProps) {
+  if (selectedSessionId === null) return <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm"><h2 className="text-base font-semibold">{t("org.title")}</h2><p className="mt-3 text-sm text-neutral-500">{t("org.selectSession")}</p></section>;
+  return (
+    <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div><h2 className="text-base font-semibold">{t("org.title")}</h2><p className="mt-1 text-sm text-neutral-500">{t("org.subtitle")}</p></div>
+        <button type="button" onClick={onAnalyze} disabled={orgLoading} className="rounded-lg bg-neutral-900 px-4 py-1.5 text-sm font-medium text-white hover:bg-neutral-700 disabled:opacity-50">{t("org.analyze")}</button>
+      </div>
+      {orgLoading ? <p className="mt-3 text-sm text-neutral-500">{t("org.loading")}</p>
+        : !orgReport ? <p className="mt-3 text-sm text-neutral-500">{t("org.empty")}</p> : (
+        <>
+          <div className="mt-4 grid gap-3 md:grid-cols-4">
+            <div className="rounded-lg border border-neutral-200 bg-neutral-50 p-3"><p className="text-xs text-neutral-500">{t("org.kpiUsefulTitle")}</p><p className="mt-1 text-lg font-semibold">{formatBytes(orgReport.useful_size_bytes)}</p><p className="text-xs text-neutral-500">{t("org.kpiUsefulSub", { total: formatBytes(orgReport.total_size_bytes), files: orgReport.total_files.toLocaleString() })}</p></div>
+            <div className="rounded-lg border border-amber-200 bg-amber-50 p-3"><p className="text-xs text-neutral-500">{t("org.kpiRotTitle")}</p><p className="mt-1 text-lg font-semibold">{formatBytes(orgReport.rot.reclaimable_bytes)} ({orgReport.rot_percent.toFixed(1)} %)</p><p className="text-xs text-neutral-600">{t("org.kpiRotSub", { dup: formatBytes(orgReport.rot.duplicate_wasted_bytes), obs: formatBytes(orgReport.rot.obsolete_bytes), triv: formatBytes(orgReport.rot.trivial_bytes) })}</p></div>
+            <div className="rounded-lg border border-neutral-200 bg-neutral-50 p-3"><p className="text-xs text-neutral-500">{t("org.kpiDepthTitle")}</p><p className="mt-1 text-lg font-semibold">{orgReport.max_depth}</p><p className="text-xs text-neutral-500">{t("org.kpiDepthSub", { deep: orgReport.deep_files.toLocaleString(), avg: orgReport.average_depth.toFixed(1) })}</p></div>
+            <div className="rounded-lg border border-red-200 bg-red-50 p-3"><p className="text-xs text-neutral-500">{t("org.kpiDlpTitle")}</p><p className="mt-1 text-lg font-semibold">{orgReport.restricted_files + orgReport.confidential_files}</p><p className="text-xs text-neutral-600">{t("org.kpiDlpSub", { r: orgReport.restricted_files, c: orgReport.confidential_files })}</p></div>
+          </div>
+          <h3 className="mt-6 text-sm font-semibold">{t("org.recommendations")}</h3>
+          {orgReport.recommendations.length === 0 ? <p className="mt-2 text-sm text-neutral-500">{t("org.noRecommendation")}</p> : (
+            <div className="mt-2 grid gap-2 md:grid-cols-2">{orgReport.recommendations.map((r) => (
+              <article key={r.kind} className="rounded-lg border border-neutral-200 p-3">
+                <div className="flex items-center justify-between gap-2"><h4 className="text-sm font-semibold">{r.title}</h4><span className="whitespace-nowrap rounded-full bg-neutral-100 px-2 py-0.5 text-xs">{t(`org.priority${r.priority === "high" ? "High" : r.priority === "medium" ? "Medium" : "Low"}`)}</span></div>
+                <p className="mt-1 text-xs text-neutral-500">{t("org.impact", { bytes: formatBytes(r.impact_bytes), files: r.impact_files.toLocaleString() })}</p>
+                <p className="mt-2 text-sm text-neutral-700">{r.finding}</p>
+                <p className="mt-1 text-sm font-medium">{r.action}</p>
+                {r.details.length > 0 ? <ul className="mt-2 list-inside list-disc text-xs text-neutral-600">{r.details.map((d) => <li key={d}>{d}</li>)}</ul> : null}
+              </article>))}
+            </div>)}
+          <h3 className="mt-6 text-sm font-semibold">{t("org.radiography")}</h3>
+          <div className="mt-2 space-y-1">
+            {[
+              { label: t("org.depth02"), files: orgReport.depth_histogram.level_0_2_files, bytes: orgReport.depth_histogram.level_0_2_bytes, cls: "bg-emerald-500" },
+              { label: t("org.depth34"), files: orgReport.depth_histogram.level_3_4_files, bytes: orgReport.depth_histogram.level_3_4_bytes, cls: "bg-amber-500" },
+              { label: t("org.depth5"), files: orgReport.depth_histogram.level_5_plus_files, bytes: orgReport.depth_histogram.level_5_plus_bytes, cls: "bg-red-500" },
+            ].map((b) => (
+              <div key={b.label} className="flex items-center gap-2 text-sm">
+                <span className="w-44 shrink-0 text-neutral-600">{b.label}</span>
+                <div className="h-3 flex-1 rounded bg-neutral-100"><div className={`h-3 rounded ${b.cls}`} style={{ width: `${orgReport.total_files > 0 ? Math.round((b.files / orgReport.total_files) * 100) : 0}%` }} /></div>
+                <span className="w-40 shrink-0 text-right text-neutral-600">{b.files.toLocaleString()} · {formatBytes(b.bytes)}</span>
+              </div>))}
+          </div>
+          <h4 className="mt-4 text-sm font-semibold">{t("org.topBranches")}</h4>
+          <div className="mt-2 overflow-x-auto"><table className="w-full text-left text-sm">
+            <thead><tr className="border-b border-neutral-200 text-neutral-500">{[t("org.branch"), t("org.files"), t("org.volume"), t("org.lastModified"), t("org.sensitivity")].map((h) => <th key={h} className="px-2 py-2 font-medium">{h}</th>)}</tr></thead>
+            <tbody>{orgReport.top_branches.map((b) => (
+              <tr key={b.path} className="border-b border-neutral-100"><td className="max-w-64 truncate px-2 py-2" title={b.path}>{b.path}</td><td className="px-2 py-2">{b.file_count.toLocaleString()}</td><td className="px-2 py-2">{formatBytes(b.total_bytes)}</td><td className="px-2 py-2">{b.last_modified_at ? formatDate(b.last_modified_at) : t("audit.none")}</td><td className="px-2 py-2">{b.restricted_files}R / {b.confidential_files}C</td></tr>))}</tbody>
+          </table></div>
+          <h4 className="mt-4 text-sm font-semibold">{t("org.catchall")}</h4>
+          {orgReport.catchall_folders.length === 0 ? <p className="mt-1 text-sm text-neutral-500">{t("org.none")}</p> : <ul className="mt-1 list-inside list-disc text-sm text-neutral-700">{orgReport.catchall_folders.map((c) => <li key={c.path}>{c.path} — {c.file_count} · {formatBytes(c.total_bytes)}</li>)}</ul>}
+          <div className="mt-6 border-t border-neutral-100 pt-4">
+            <label htmlFor="org-export-path" className="mb-1 block text-sm text-neutral-600">{t("org.exportPathLabel")}</label>
+            <div className="flex flex-wrap gap-2">
+              <input id="org-export-path" type="text" value={orgExportPath} onChange={(e) => setOrgExportPath(e.currentTarget.value)} placeholder={t("org.exportPathPlaceholder")} className="min-w-64 flex-1 rounded-lg border border-neutral-300 px-3 py-1.5 text-sm outline-none focus:border-neutral-500" />
+              <button type="button" onClick={onExport} className="rounded-lg border border-neutral-300 px-4 py-1.5 text-sm font-medium hover:bg-neutral-100">{t("org.export")}</button>
+            </div>
+            <p className="mt-1 text-xs text-neutral-500">{t("org.note")}</p>
+            {orgExportSuccess ? <p className="mt-2 rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-700">{orgExportSuccess}</p> : null}
+          </div>
+        </>)}
+    </section>
   );
 }
 

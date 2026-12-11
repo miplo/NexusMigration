@@ -1,5 +1,6 @@
 mod db;
 mod dlp_scanner;
+mod org_analyzer;
 mod remediation_exec;
 mod remediator;
 mod sharepoint_audit;
@@ -641,6 +642,22 @@ async fn apply_remediation(
     .map_err(|e| format!("Tâche d'application terminée anormalement : {e}"))?
 }
 
+/// Étape A : diagnostic organisationnel (ROT, profondeur, préconisations).
+/// Exécuté en `spawn_blocking` avec verrou DB bref (lecture des agrégats).
+#[tauri::command]
+async fn analyze_organization(
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Result<crate::org_analyzer::OrgDiagnosticReport, String> {
+    let db = state.db_arc();
+    tokio::task::spawn_blocking(move || {
+        let conn = db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+        crate::org_analyzer::analyze_session_organization(&conn, &session_id)
+    })
+    .await
+    .map_err(|e| format!("Tâche d'analyse organisationnelle terminée anormalement : {e}"))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -665,7 +682,8 @@ pub fn run() {
             get_audit_issues,
             preview_remediation,
             export_audit_csv,
-            apply_remediation
+            apply_remediation,
+            analyze_organization
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
