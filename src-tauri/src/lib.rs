@@ -1,4 +1,5 @@
 mod db;
+mod remediator;
 mod sharepoint_audit;
 mod smb_scanner;
 
@@ -364,6 +365,17 @@ async fn start_scan(
     };
 
     if let Ok(conn) = state.db.lock() {
+        // Compteurs réels de fin de scan : l'historique n'affiche plus 0 / 0 B.
+        if let Some(stats) = &scan_stats {
+            let _ = db::update_session_totals(
+                &conn,
+                session_id,
+                i64::try_from(stats.total_files).unwrap_or(i64::MAX),
+                i64::try_from(stats.total_size_bytes).unwrap_or(i64::MAX),
+                i64::try_from(stats.scanned_files).unwrap_or(i64::MAX),
+                i64::try_from(stats.scanned_size_bytes).unwrap_or(i64::MAX),
+            );
+        }
         let _ = db::update_session_status(&conn, session_id, final_status);
     }
 
@@ -430,6 +442,87 @@ fn get_audit_issues(
         .map_err(|e| format!("Échec anomalies d'audit (session {id}) : {e}"))
 }
 
+/// Prévisualise les corrections (Dry-Run) : génère `proposed_path` pour chaque
+/// fichier en anomalie, résout les collisions, l'écrit en base et retourne les
+/// anomalies avec les suggestions à jour.
+///
+/// # Errors
+/// Erreur si `session_id` n'est pas un entier ou si un accès DB échoue.
+#[tauri::command]
+fn preview_remediation(
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<DbAuditIssue>, String> {
+    let id: i64 = session_id
+        .parse()
+        .map_err(|_| format!("session_id invalide : {session_id:?}"))?;
+    let mut conn = state
+        .db
+        .lock()
+        .map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+    let rules = db::list_rename_rules(&conn, id)
+        .map_err(|e| format!("Échec règles de renommage (session {id}) : {e}"))?;
+    let files = db::list_files_to_remediate(&conn, id)
+        .map_err(|e| format!("Échec fichiers à corriger (session {id}) : {e}"))?;
+
+    let mut proposed_paths: Vec<String> = Vec::with_capacity(files.len());
+    for file in &files {
+        proposed_paths.push(remediator::generate_proposed_path(&file.relative_path, &rules).1);
+    }
+    remediator::resolve_collisions(&mut proposed_paths);
+
+    let file_ids: Vec<i64> = files.iter().map(|f| f.id).collect();
+    let mut committed = false;
+    {
+        if let Ok(tx) = conn.transaction() {
+            for (file_id, proposed_path) in file_ids.iter().zip(proposed_paths.iter()) {
+                let proposed_name = remediator::split_segments(proposed_path)
+                    .last()
+                    .cloned();
+                db::update_proposed_path(
+                    &tx,
+                    *file_id,
+                    proposed_name.as_deref(),
+                    Some(proposed_path.as_str()),
+                )
+                .map_err(|e| format!("Échec proposition {proposed_path} (fichier {file_id}) : {e}"))?;
+            }
+            tx.commit()
+                .map_err(|e| format!("Échec commit propositions (session {id}) : {e}"))?;
+            committed = true;
+        }
+    }
+    if !committed {
+        // Repli hors transaction (création de transaction impossible).
+        for (file_id, proposed_path) in file_ids.iter().zip(proposed_paths.iter()) {
+            let proposed_name = remediator::split_segments(proposed_path)
+                .last()
+                .cloned();
+            db::update_proposed_path(
+                &conn,
+                *file_id,
+                proposed_name.as_deref(),
+                Some(proposed_path.as_str()),
+            )
+            .map_err(|e| format!("Échec proposition {proposed_path} (fichier {file_id}) : {e}"))?;
+        }
+    }
+
+    let mut issues = db::get_audit_issues_by_session(&conn, id)
+        .map_err(|e| format!("Échec anomalies avec propositions (session {id}) : {e}"))?;
+    let proposed_by_file: std::collections::HashMap<i64, String> = file_ids
+        .iter()
+        .cloned()
+        .zip(proposed_paths.iter().cloned())
+        .collect();
+    for issue in &mut issues {
+        if let Some(proposed_path) = proposed_by_file.get(&issue.file_id) {
+            issue.suggested_fix = Some(proposed_path.clone());
+        }
+    }
+    Ok(issues)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -450,7 +543,8 @@ pub fn run() {
             start_scan,
             cancel_scan,
             list_sessions,
-            get_audit_issues
+            get_audit_issues,
+            preview_remediation
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -273,6 +273,30 @@ pub fn update_session_status(
     Ok(())
 }
 
+/// Met à jour les compteurs de session après un scan (totaux + valeurs scannées).
+pub fn update_session_totals(
+    conn: &Connection,
+    session_id: i64,
+    total_files: i64,
+    total_size_bytes: i64,
+    scanned_files: i64,
+    scanned_size_bytes: i64,
+) -> DbResult<()> {
+    conn.execute(
+        "UPDATE sessions SET total_files = ?1, total_size_bytes = ?2,
+         scanned_files = ?3, scanned_size_bytes = ?4, updated_at = datetime('now')
+         WHERE id = ?5",
+        params![
+            total_files,
+            total_size_bytes,
+            scanned_files,
+            scanned_size_bytes,
+            session_id
+        ],
+    )?;
+    Ok(())
+}
+
 // API Lot 1 : lecture unitaire (utilisée par les tests et futurs écrans).
 #[allow(dead_code)]
 pub fn get_session(conn: &Connection, session_id: i64) -> DbResult<Option<Session>> {
@@ -482,6 +506,141 @@ pub fn get_audit_issues_by_session(
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(issues)
+}
+
+/// Fichiers d'une session dont le statut d'audit diffère de `ready` (et NON NULL).
+pub fn list_files_to_remediate(conn: &Connection, session_id: i64) -> DbResult<Vec<ScannedFile>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, session_id, relative_path, name, extension, size_bytes,
+                created_at, modified_at, accessed_at, attributes,
+                audit_status, audit_details, proposed_name, proposed_path
+         FROM scanned_files
+         WHERE session_id = ?1 AND audit_status IS NOT NULL AND audit_status != 'ready'
+         ORDER BY id",
+    )?;
+    let files: Vec<ScannedFile> = stmt
+        .query_map(params![session_id], map_row_to_scanned_file)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(files)
+}
+
+fn parse_audit_status(s: &str) -> DbResult<AuditStatus> {
+    Ok(match s {
+        "ready" => AuditStatus::Ready,
+        "name_fixed" => AuditStatus::NameFixed,
+        "path_too_long" => AuditStatus::PathTooLong,
+        "blocked" => AuditStatus::Blocked,
+        "excluded" => AuditStatus::Excluded,
+        "empty_file" => AuditStatus::EmptyFile,
+        "reserved_name" => AuditStatus::ReservedName,
+        "invalid_chars" => AuditStatus::InvalidChars,
+        "max_size_exceeded" => AuditStatus::MaxSizeExceeded,
+        _ => return Err(DbError::Migration(format!("Invalid audit status: {s}"))),
+    })
+}
+
+fn parse_file_attributes(v: i32) -> DbResult<FileAttributes> {
+    Ok(match v {
+        0 => FileAttributes::None,
+        1 => FileAttributes::ReadOnly,
+        2 => FileAttributes::Hidden,
+        4 => FileAttributes::System,
+        16 => FileAttributes::Directory,
+        32 => FileAttributes::Archive,
+        256 => FileAttributes::Temporary,
+        2048 => FileAttributes::Compressed,
+        16384 => FileAttributes::Encrypted,
+        _ => return Err(DbError::Migration(format!("Invalid file attributes: {v}"))),
+    })
+}
+
+fn map_row_to_scanned_file(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScannedFile> {
+    Ok(ScannedFile {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        relative_path: row.get(2)?,
+        name: row.get(3)?,
+        extension: row.get(4)?,
+        size_bytes: row.get(5)?,
+        created_at: parse_datetime(&row.get::<_, String>(6)?)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
+        modified_at: parse_datetime(&row.get::<_, String>(7)?)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
+        accessed_at: row
+            .get::<_, Option<String>>(8)?
+            .map(|s| {
+                parse_datetime(&s).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+            })
+            .transpose()?,
+        attributes: parse_file_attributes(row.get::<_, i32>(9)?)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
+        audit_status: row
+            .get::<_, Option<String>>(10)?
+            .map(|s| {
+                parse_audit_status(&s)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+            })
+            .transpose()?,
+        audit_details: row.get(11)?,
+        proposed_name: row.get(12)?,
+        proposed_path: row.get(13)?,
+    })
+}
+
+/// Met à jour uniquement `proposed_name`/`proposed_path` d'un fichier.
+pub fn update_proposed_path(
+    conn: &Connection,
+    file_id: i64,
+    proposed_name: Option<&str>,
+    proposed_path: Option<&str>,
+) -> DbResult<()> {
+    conn.execute(
+        "UPDATE scanned_files SET proposed_name = ?1, proposed_path = ?2 WHERE id = ?3",
+        params![proposed_name, proposed_path, file_id],
+    )?;
+    Ok(())
+}
+
+/// Toutes les règles de renommage d'une session (ordre : priorité, puis id).
+pub fn list_rename_rules(conn: &Connection, session_id: i64) -> DbResult<Vec<RenameRule>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, session_id, pattern, replacement, is_regex, priority, enabled, created_at
+         FROM rename_rules WHERE session_id = ?1 ORDER BY priority, id",
+    )?;
+    let rules: Vec<RenameRule> = stmt
+        .query_map(params![session_id], |row| {
+            Ok(RenameRule {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                pattern: row.get(2)?,
+                replacement: row.get(3)?,
+                is_regex: row.get::<_, i32>(4)? != 0,
+                priority: row.get(5)?,
+                enabled: row.get::<_, i32>(6)? != 0,
+                created_at: parse_datetime(&row.get::<_, String>(7)?)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rules)
+}
+
+// API Lot 2 (règles de renommage) : insertion consommée par l'écran de config ultérieur.
+#[allow(dead_code)]
+pub fn insert_rename_rule(conn: &Connection, rule: &RenameRule) -> DbResult<i64> {
+    conn.execute(
+        "INSERT INTO rename_rules (session_id, pattern, replacement, is_regex, priority, enabled)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            rule.session_id,
+            rule.pattern,
+            rule.replacement,
+            i32::from(rule.is_regex),
+            rule.priority,
+            i32::from(rule.enabled)
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
 }
 
 fn parse_issue_type(s: &str) -> DbResult<AuditIssueType> {
