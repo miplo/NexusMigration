@@ -48,6 +48,117 @@ function formatDate(value: string): string {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
 }
 
+/**
+ * Tronque un chemin au milieu de chaîne au-delà de 75 caractères :
+ * environ 32 caractères au début (dossier racine) + `…` + 42 caractères à la
+ * fin (nom complet du fichier et son extension), afin que le document
+ * concerné reste toujours identifiable. Le chemin complet reste accessible
+ * via l'attribut `title` au survol.
+ */
+function truncateMiddle(path: string, maxLength = 75): string {
+  if (path.length <= maxLength) return path;
+  const ellipsis = "…";
+  const startLength = 32;
+  const endLength = 42;
+  return `${path.slice(0, startLength)}${ellipsis}${path.slice(-endLength)}`;
+}
+
+const PAGE_SIZE_OPTIONS = [50, 100, 250, 500] as const;
+
+interface PaginationBarProps {
+  page: number;
+  totalPages: number;
+  pageSize: number;
+  totalItems: number;
+  from: number;
+  to: number;
+  pageSizeId: string;
+  onPageChange: (page: number) => void;
+  onPageSizeChange: (pageSize: number) => void;
+}
+
+function PaginationBar({
+  page,
+  totalPages,
+  pageSize,
+  totalItems,
+  from,
+  to,
+  pageSizeId,
+  onPageChange,
+  onPageSizeChange,
+}: PaginationBarProps) {
+  const { t } = useTranslation();
+  const buttonClass =
+    "rounded-lg border border-neutral-300 px-3 py-1.5 text-sm font-medium hover:bg-neutral-100 disabled:cursor-not-allowed disabled:opacity-50";
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3 border-t border-neutral-200 px-2 py-3 text-sm text-neutral-600">
+      <label htmlFor={pageSizeId} className="flex items-center gap-2">
+        {t("pagination.rowsPerPage")}
+        <select
+          id={pageSizeId}
+          value={pageSize}
+          onChange={(e) => onPageSizeChange(Number(e.currentTarget.value))}
+          className="rounded-lg border border-neutral-300 px-2 py-1.5 text-sm outline-none focus:border-neutral-500"
+        >
+          {PAGE_SIZE_OPTIONS.map((size) => (
+            <option key={size} value={size}>
+              {size}
+            </option>
+          ))}
+        </select>
+      </label>
+      <span>
+        {t("pagination.showing", {
+          from: from.toLocaleString(),
+          to: to.toLocaleString(),
+          total: totalItems.toLocaleString(),
+        })}
+      </span>
+      <span>
+        {t("pagination.page", {
+          current: page.toLocaleString(),
+          total: totalPages.toLocaleString(),
+        })}
+      </span>
+      <div className="flex flex-wrap gap-2">
+        <button
+          type="button"
+          onClick={() => onPageChange(1)}
+          disabled={page <= 1}
+          className={buttonClass}
+        >
+          {t("pagination.first")}
+        </button>
+        <button
+          type="button"
+          onClick={() => onPageChange(page - 1)}
+          disabled={page <= 1}
+          className={buttonClass}
+        >
+          {t("pagination.previous")}
+        </button>
+        <button
+          type="button"
+          onClick={() => onPageChange(page + 1)}
+          disabled={page >= totalPages}
+          className={buttonClass}
+        >
+          {t("pagination.next")}
+        </button>
+        <button
+          type="button"
+          onClick={() => onPageChange(totalPages)}
+          disabled={page >= totalPages}
+          className={buttonClass}
+        >
+          {t("pagination.last")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function App() {
   const { t } = useTranslation();
   const [sourcePath, setSourcePath] = useState("");
@@ -69,6 +180,10 @@ function App() {
   const [confirmApplyOpen, setConfirmApplyOpen] = useState(false);
   const [isApplying, setIsApplying] = useState(false);
   const [applyReport, setApplyReport] = useState<ApplyRemediationReport | null>(null);
+  const [issuesPage, setIssuesPage] = useState(1);
+  const [issuesPageSize, setIssuesPageSize] = useState(100);
+  const [dlpPage, setDlpPage] = useState(1);
+  const [dlpPageSize, setDlpPageSize] = useState(100);
   const scanningRef = useRef(false);
   const lastProgressRef = useRef<ScanProgressPayload | null>(null);
 
@@ -140,6 +255,23 @@ function App() {
       unlisten?.();
     };
   }, [loadSessions]);
+  // Réinitialisation à la page 1 dès qu'on change de session.
+  useEffect(() => {
+    setIssuesPage(1);
+    setDlpPage(1);
+  }, [selectedSessionId]);
+
+  // Réinitialisation à la page 1 dès qu'on change la taille de page.
+  const handleIssuesPageSizeChange = (size: number) => {
+    setIssuesPageSize(size);
+    setIssuesPage(1);
+  };
+
+  const handleDlpPageSizeChange = (size: number) => {
+    setDlpPageSize(size);
+    setDlpPage(1);
+  };
+
   async function handleStartScan() {
     const path = sourcePath.trim();
     if (!path) {
@@ -249,7 +381,7 @@ function App() {
     restricted: "bg-red-100 text-red-800",
   };
   const sensitivityBadge = (level: SensitivityLevel) => (
-    <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${sensitivityClass[level]}`}>
+    <span className={`whitespace-nowrap rounded-full px-2 py-0.5 text-xs font-medium ${sensitivityClass[level]}`}>
       {t(`dlp.${level}`, { defaultValue: level })}
     </span>
   );
@@ -261,9 +393,23 @@ function App() {
     critical: "bg-red-100 text-red-800",
   };
 
+  const issuesTotalPages = Math.max(1, Math.ceil(issues.length / issuesPageSize));
+  const clampedIssuesPage = Math.min(issuesPage, issuesTotalPages);
+  const paginatedIssues = issues.slice(
+    (clampedIssuesPage - 1) * issuesPageSize,
+    clampedIssuesPage * issuesPageSize,
+  );
+
+  const dlpTotalPages = Math.max(1, Math.ceil(sensitiveFiles.length / dlpPageSize));
+  const clampedDlpPage = Math.min(dlpPage, dlpTotalPages);
+  const paginatedSensitiveFiles = sensitiveFiles.slice(
+    (clampedDlpPage - 1) * dlpPageSize,
+    clampedDlpPage * dlpPageSize,
+  );
+
   return (
     <main className="min-h-screen bg-neutral-50 text-neutral-900">
-      <div className="mx-auto max-w-6xl space-y-6 p-6">
+      <div className="w-full space-y-6 px-6 py-6">
         <header>
           <h1 className="text-2xl font-semibold">{t("app.title")}</h1>
           <p className="mt-1 text-sm text-neutral-500">{t("app.subtitle")}</p>
@@ -518,38 +664,59 @@ function App() {
           ) : issues.length === 0 ? (
             <p className="mt-3 text-sm text-neutral-500">{t("audit.empty")}</p>
           ) : (
-            <div className="mt-3 overflow-x-auto">
-              <table className="w-full text-left text-sm">
-                <thead>
-                  <tr className="border-b border-neutral-200 text-neutral-500">
-                    <th className="px-2 py-2 font-medium">{t("audit.relativePath")}</th>
-                    <th className="px-2 py-2 font-medium">{t("dlp.level")}</th>
-                    <th className="px-2 py-2 font-medium">{t("audit.type")}</th>
-                    <th className="px-2 py-2 font-medium">{t("audit.severity")}</th>
-                    <th className="px-2 py-2 font-medium">{t("audit.message")}</th>
-                    <th className="px-2 py-2 font-medium">{t("audit.suggestedFix")}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {issues.map((issue) => (
-                    <tr key={issue.id} className="border-b border-neutral-100 align-top">
-                      <td className="px-2 py-2 text-neutral-600" title={issue.relative_path}>
-                        {issue.relative_path}
-                      </td>
-                      <td className="px-2 py-2" title={issue.sensitivity_reasons ?? undefined}>{sensitivityBadge(issue.sensitivity_level)}</td>
-                      <td className="px-2 py-2">{t(`issueType.${issue.issue_type}`, { defaultValue: issue.issue_type })}</td>
-                      <td className="px-2 py-2">
-                        <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${severityClass[issue.severity]}`}>
-                          {t(`severity.${issue.severity}`, { defaultValue: issue.severity })}
-                        </span>
-                      </td>
-                      <td className="px-2 py-2">{issue.message}</td>
-                      <td className="px-2 py-2">{issue.suggested_fix ?? t("audit.none")}</td>
+            <>
+              <div className="mt-3">
+                <table className="table-fixed w-full text-left text-sm">
+                  <colgroup>
+                    <col className="w-[38%]" />
+                    <col className="w-[10%]" />
+                    <col className="w-[13%]" />
+                    <col className="w-[9%]" />
+                    <col className="w-[16%]" />
+                    <col className="w-[14%]" />
+                  </colgroup>
+                  <thead>
+                    <tr className="border-b border-neutral-200 text-neutral-500">
+                      <th className="w-[38%] px-2 py-2 font-medium">{t("audit.relativePath")}</th>
+                      <th className="w-[10%] px-2 py-2 font-medium">{t("dlp.level")}</th>
+                      <th className="w-[13%] px-2 py-2 font-medium">{t("audit.type")}</th>
+                      <th className="w-[9%] px-2 py-2 font-medium">{t("audit.severity")}</th>
+                      <th className="w-[16%] px-2 py-2 font-medium">{t("audit.message")}</th>
+                      <th className="w-[14%] px-2 py-2 font-medium">{t("audit.suggestedFix")}</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody>
+                    {paginatedIssues.map((issue) => (
+                      <tr key={issue.id} className="border-b border-neutral-100 align-top">
+                        <td className="w-[38%] break-words whitespace-normal px-2 py-2 text-neutral-600" title={issue.relative_path}>
+                          {truncateMiddle(issue.relative_path)}
+                        </td>
+                        <td className="break-words px-2 py-2" title={issue.sensitivity_reasons ?? undefined}>{sensitivityBadge(issue.sensitivity_level)}</td>
+                        <td className="break-words px-2 py-2">{t(`issueType.${issue.issue_type}`, { defaultValue: issue.issue_type })}</td>
+                        <td className="px-2 py-2">
+                          <span className={`whitespace-nowrap rounded-full px-2 py-0.5 text-xs font-medium ${severityClass[issue.severity]}`}>
+                            {t(`severity.${issue.severity}`, { defaultValue: issue.severity })}
+                          </span>
+                        </td>
+                        <td className="break-words px-2 py-2">{issue.message}</td>
+                        <td className="break-words px-2 py-2">{issue.suggested_fix ?? t("audit.none")}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <PaginationBar
+                page={clampedIssuesPage}
+                totalPages={issuesTotalPages}
+                pageSize={issuesPageSize}
+                totalItems={issues.length}
+                from={issues.length === 0 ? 0 : (clampedIssuesPage - 1) * issuesPageSize + 1}
+                to={Math.min(clampedIssuesPage * issuesPageSize, issues.length)}
+                pageSizeId="issues-page-size"
+                onPageChange={setIssuesPage}
+                onPageSizeChange={handleIssuesPageSizeChange}
+              />
+            </>
           )}
         </section>
         <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
@@ -560,24 +727,44 @@ function App() {
           ) : sensitiveFiles.length === 0 ? (
             <p className="mt-3 text-sm text-neutral-500">{t("dlp.empty")}</p>
           ) : (
-            <div className="mt-3 overflow-x-auto">
-              <table className="w-full text-left text-sm">
-                <thead><tr className="border-b border-neutral-200 text-neutral-500">
-                  <th className="px-2 py-2 font-medium">{t("dlp.relativePath")}</th>
-                  <th className="px-2 py-2 font-medium">{t("dlp.level")}</th>
-                  <th className="px-2 py-2 font-medium">{t("dlp.reasons")}</th>
-                </tr></thead>
-                <tbody>
-                  {sensitiveFiles.map((f) => (
-                    <tr key={f.id} className="border-b border-neutral-100">
-                      <td className="px-2 py-2" title={f.relative_path}>{f.relative_path}</td>
-                      <td className="px-2 py-2">{sensitivityBadge(f.sensitivity_level)}</td>
-                      <td className="px-2 py-2 text-neutral-600">{f.sensitivity_reasons ?? t("audit.none")}</td>
+            <>
+              <div className="mt-3">
+                <table className="table-fixed w-full text-left text-sm">
+                  <colgroup>
+                    <col className="w-[38%]" />
+                    <col className="w-[10%]" />
+                    <col className="w-[52%]" />
+                  </colgroup>
+                  <thead>
+                    <tr className="border-b border-neutral-200 text-neutral-500">
+                      <th className="w-[38%] px-2 py-2 font-medium">{t("dlp.relativePath")}</th>
+                      <th className="w-[10%] px-2 py-2 font-medium">{t("dlp.level")}</th>
+                      <th className="w-[52%] px-2 py-2 font-medium">{t("dlp.reasons")}</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody>
+                    {paginatedSensitiveFiles.map((f) => (
+                      <tr key={f.id} className="border-b border-neutral-100 align-top">
+                        <td className="w-[38%] break-words whitespace-normal px-2 py-2" title={f.relative_path}>{truncateMiddle(f.relative_path)}</td>
+                        <td className="break-words px-2 py-2">{sensitivityBadge(f.sensitivity_level)}</td>
+                        <td className="break-words px-2 py-2 text-neutral-600">{f.sensitivity_reasons ?? t("audit.none")}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <PaginationBar
+                page={clampedDlpPage}
+                totalPages={dlpTotalPages}
+                pageSize={dlpPageSize}
+                totalItems={sensitiveFiles.length}
+                from={sensitiveFiles.length === 0 ? 0 : (clampedDlpPage - 1) * dlpPageSize + 1}
+                to={Math.min(clampedDlpPage * dlpPageSize, sensitiveFiles.length)}
+                pageSizeId="dlp-page-size"
+                onPageChange={setDlpPage}
+                onPageSizeChange={handleDlpPageSizeChange}
+              />
+            </>
           )}
         </section>
       </div>
