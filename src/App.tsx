@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
+import { check as checkForUpdate, type Update } from "@tauri-apps/plugin-updater";
+import { relaunch } from "@tauri-apps/plugin-process";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import HelpTooltip from "./components/HelpTooltip";
@@ -346,6 +348,15 @@ function App() {
   const [recoveryDismissed, setRecoveryDismissed] = useState(false);
   const [releaseNotesOpen, setReleaseNotesOpen] = useState(false);
   const [releaseNotes, setReleaseNotes] = useState<string | null>(null);
+  // V2.0.0 — mise à jour automatique signée (plugin updater) : `updateAvailable`
+  // détient la ressource `Update` retournée par `check()` (à garder en vie tant
+  // que la bannière est affichée), les autres états pilotent le bouton du
+  // bandeau et la progression du téléchargement.
+  const [updateAvailable, setUpdateAvailable] = useState<Update | null>(null);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateInstalling, setUpdateInstalling] = useState(false);
+  const [updateProgressPercent, setUpdateProgressPercent] = useState<number | null>(null);
+  const [updateMessage, setUpdateMessage] = useState<string | null>(null);
   const [sessionToDelete, setSessionToDelete] = useState<Session | null>(null);
   const [isDeletingSession, setIsDeletingSession] = useState(false);
   const selectedSessionIdRef = useRef<number | null>(null);
@@ -469,6 +480,11 @@ function App() {
       .catch(() => {
         /* ancienne base / backend sans la commande : silencieux */
       });
+    // V2.0.0 — recherche silencieuse d'une mise à jour signée au démarrage
+    // (aucune bannière si l'application est à jour ou hors ligne).
+    if (isTauri()) {
+      void handleCheckForUpdates(true);
+    }
   }, [loadSessions, loadPrescanReport]);
 
   // Indicateur d'activité temps réel de l'analyse organisationnelle (v1.2.0) :
@@ -733,6 +749,102 @@ function App() {
       setReleaseNotes(notes);
     } catch (e) {
       setError(toErrorMessage(e));
+    }
+  }
+
+  /** V2.0.0 — vérifie les mises à jour signées (plugin updater, canal GitHub
+   * Releases `latest.json`). Silencieux au démarrage (`silent = true`) :
+   * aucun message si rien de nouveau ; explicite depuis le bouton du bandeau
+   * sinon (« à jour » confirmé). La ressource `Update` est conservée pour
+   * permettre l'installation différée depuis la bannière. */
+  async function handleCheckForUpdates(silent: boolean) {
+    if (!isTauri() || updateChecking || updateInstalling) return;
+    setUpdateChecking(true);
+    try {
+      const update = await checkForUpdate();
+      if (update && update.version !== update.currentVersion) {
+        const previous = updateAvailable;
+        setUpdateAvailable(update);
+        setUpdateMessage(null);
+        if (previous && previous !== update) {
+          try {
+            await previous.close();
+          } catch {
+            /* ressource déjà libérée */
+          }
+        }
+      } else {
+        // `null` = à jour (le plugin ne retourne une mise à jour que si la
+        // version distante est plus récente) ; comparaison en garde-fou.
+        if (!silent) setUpdateMessage(t("updater.upToDate"));
+      }
+    } catch {
+      // Réseau indisponible, endpoint injoignable ou signature invalide :
+      // au démarrage on reste silencieux, le bouton manuel signale l'échec.
+      if (!silent) setUpdateMessage(t("updater.checkFailed"));
+    } finally {
+      setUpdateChecking(false);
+    }
+  }
+
+  /** V2.0.0 — télécharge puis installe la mise à jour disponible (artefact
+   * vérifié contre la clé publique embarquée) ; sous Windows, l'installateur
+   * referme l'application pendant l'installation puis la relance
+   * (`restartAfterInstall`), sinon redémarrage explicite via le plugin
+   * process. */
+  async function handleInstallUpdate() {
+    const update = updateAvailable;
+    if (!update || updateInstalling) return;
+    setUpdateInstalling(true);
+    setUpdateMessage(null);
+    setUpdateProgressPercent(null);
+    let contentLength: number | undefined;
+    let downloaded = 0;
+    try {
+      await update.downloadAndInstall(
+        (event) => {
+          if (event.event === "Started") {
+            contentLength = event.data.contentLength;
+            downloaded = 0;
+            setUpdateProgressPercent(contentLength ? 0 : null);
+          } else if (event.event === "Progress") {
+            downloaded += event.data.chunkLength;
+            if (contentLength) {
+              setUpdateProgressPercent(Math.min(100, Math.round((downloaded / contentLength) * 100)));
+            }
+          } else if (event.event === "Finished") {
+            setUpdateProgressPercent(100);
+          }
+        },
+        { restartAfterInstall: true },
+      );
+      setUpdateAvailable(null);
+      setUpdateInstalling(false);
+      setUpdateProgressPercent(null);
+      try {
+        await relaunch();
+      } catch {
+        /* Windows : l'installateur a déjà fermé (et relancé) l'application. */
+      }
+      setUpdateMessage(t("updater.installed"));
+    } catch {
+      setUpdateMessage(t("updater.installFailed"));
+      setUpdateInstalling(false);
+      setUpdateProgressPercent(null);
+    }
+  }
+
+  /** V2.0.0 — masque la proposition de mise à jour (libère la ressource). */
+  async function handleDismissUpdate() {
+    const update = updateAvailable;
+    setUpdateAvailable(null);
+    setUpdateMessage(null);
+    if (update) {
+      try {
+        await update.close();
+      } catch {
+        /* ressource déjà libérée */
+      }
     }
   }
 
@@ -1087,9 +1199,35 @@ function App() {
                 <button type="button" onClick={() => handleChangeLanguage("fr")} aria-pressed={currentLang === "fr"} className={`px-3 py-1.5 text-sm font-medium ${currentLang === "fr" ? "bg-neutral-900 text-white" : "bg-white hover:bg-neutral-100"}`}>FR</button>
                 <button type="button" onClick={() => handleChangeLanguage("en")} aria-pressed={currentLang === "en"} className={`px-3 py-1.5 text-sm font-medium ${currentLang === "en" ? "bg-neutral-900 text-white" : "bg-white hover:bg-neutral-100"}`}>EN</button>
               </div>
+              {/* V2.0.0 — vérification manuelle des mises à jour signées
+                  (le contrôle silencieux a lieu au démarrage). */}
+              <button type="button" onClick={() => void handleCheckForUpdates(false)} disabled={updateChecking || updateInstalling} title={t("updater.check")} className="rounded-lg border border-neutral-300 bg-white px-3 py-1.5 text-sm font-medium hover:bg-neutral-100 disabled:cursor-not-allowed disabled:opacity-50">{updateChecking ? t("updater.checking") : t("updater.check")}</button>
               <button type="button" onClick={() => void handleOpenReleaseNotes()} title={t("releaseNotes.button")} aria-label={t("releaseNotes.button")} className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-neutral-300 bg-white text-sm font-bold text-neutral-700 hover:border-neutral-500 hover:text-neutral-900">?</button>
             </div>
           </header>
+          {/* V2.0.0 — bannière de mise à jour disponible / en cours (plugin
+              updater) : toujours visible, bandeau replié ou non. */}
+          {updateAvailable || updateInstalling || updateMessage ? (
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-sky-300 bg-sky-50 px-3 py-2 text-sm text-sky-900" role="status">
+              {updateInstalling ? (
+                <>
+                  <span>{t("updater.installing")}{updateProgressPercent !== null ? ` — ${t("updater.progress", { percent: updateProgressPercent })}` : ""}</span>
+                  <div className="h-2 w-full overflow-hidden rounded-full bg-sky-100" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={updateProgressPercent ?? 0}>
+                    <div className="h-full rounded-full bg-sky-600 transition-[width] duration-300" style={{ width: `${updateProgressPercent ?? 0}%` }} />
+                  </div>
+                </>
+              ) : updateAvailable ? (
+                <>
+                  <span><strong>{t("updater.availableTitle", { version: updateAvailable.version })}</strong> · {t("updater.availableBody", { current: updateAvailable.currentVersion })}</span>
+                  {updateAvailable.body ? <p className="w-full whitespace-pre-wrap text-xs text-sky-800">{updateAvailable.body}</p> : null}
+                  <button type="button" onClick={() => void handleInstallUpdate()} className="rounded-lg bg-sky-600 px-3 py-1 text-sm font-medium text-white hover:bg-sky-700">{t("updater.install")}</button>
+                  <button type="button" onClick={() => void handleDismissUpdate()} className="rounded-lg border border-sky-300 bg-white px-3 py-1 text-sm font-medium text-sky-900 hover:bg-sky-100">{t("updater.dismiss")}</button>
+                </>
+              ) : (
+                <span>{updateMessage}</span>
+              )}
+            </div>
+          ) : null}
           {headerCollapsed ? null : (
           <>
           {/* V1.2.5 — 4 onglets = 4 pages exclusives, couleurs pastel :

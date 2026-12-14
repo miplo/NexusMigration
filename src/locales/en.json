@@ -183,7 +183,7 @@
   },
   "releaseNotes": {
     "button": "Release notes",
-    "title": "Release notes — NexusMigrate v1.2.8",
+    "title": "Release notes — NexusMigrate v2.0.0",
     "loading": "Loading release notes…",
     "close": "Close"
   },
@@ -322,7 +322,7 @@
     "error": "Failed to generate the PDF report.",
     "page": "Page",
     "generatedAt": "Generated on",
-    "appVersion": "NexusMigration v1.2.8 — A4 landscape report",
+    "appVersion": "NexusMigration v2.0.0 — A4 landscape report",
     "historyTitle": "History",
     "auditTitle": "Audit",
     "orgTitle": "Diagnostics & Recommendations",
@@ -336,5 +336,20 @@
     "previous": "Previous",
     "next": "Next",
     "last": "Last"
+  },
+  "updater": {
+    "check": "Check for updates",
+    "checking": "Checking…",
+    "upToDate": "NexusMigrate is up to date (no newer signed release available).",
+    "checkFailed": "Could not check for updates (network unavailable or update channel unreachable). Please retry later.",
+    "availableTitle": "New version available: v{{version}}",
+    "availableBody": "Current version: {{current}}",
+    "install": "Download and install",
+    "installing": "Installing the update…",
+    "progress": "{{percent}}% downloaded",
+    "installed": "Update installed: restarting the application…",
+    "installFailed": "Update installation failed. Please retry later.",
+    "dismiss": "Later",
+    "notes": "v2.0.0 release notes"
   }
 }
