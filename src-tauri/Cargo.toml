@@ -1,6 +1,6 @@
 [package]
 name = "tauri-app"
-version = "1.2.8"
+version = "2.0.0"
 description = "NexusMigration — audit de partages SMB et préparation SharePoint Online"
 authors = ["SYNÍR Studio"]
 edition = "2024"
@@ -29,6 +29,7 @@ thiserror = "1"
 walkdir = "2"
 regex = "1"
 tokio = { version = "1", features = ["fs", "sync", "rt", "rt-multi-thread"] }
+tauri-plugin-process = "2"
 
 [dev-dependencies]
 tempfile = "3"
@@ -41,3 +42,9 @@ lto = true
 opt-level = 3
 panic = "abort"
 strip = true
+
+# V2.0.0 — updater Tauri (hors mobile) : vérifie et installe les mises à jour
+# signées publiées sur les GitHub Releases (voir `plugins.updater` dans
+# `tauri.conf.json`).
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-updater = "2"

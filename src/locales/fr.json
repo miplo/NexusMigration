@@ -183,7 +183,7 @@
   },
   "releaseNotes": {
     "button": "Notes de version",
-    "title": "Notes de version — NexusMigrate v1.2.8",
+    "title": "Notes de version — NexusMigrate v2.0.0",
     "loading": "Chargement des notes de version…",
     "close": "Fermer"
   },
@@ -322,7 +322,7 @@
     "error": "Échec de la génération du rapport PDF.",
     "page": "Page",
     "generatedAt": "Généré le",
-    "appVersion": "NexusMigration v1.2.8 — Rapport paysage A4",
+    "appVersion": "NexusMigration v2.0.0 — Rapport paysage A4",
     "historyTitle": "Historique",
     "auditTitle": "Audit",
     "orgTitle": "Diagnostic & Préconisations",
@@ -336,5 +336,20 @@
     "previous": "Précédente",
     "next": "Suivante",
     "last": "Dernière"
+  },
+  "updater": {
+    "check": "Vérifier les mises à jour",
+    "checking": "Vérification…",
+    "upToDate": "NexusMigrate est à jour (aucune nouvelle version signée disponible).",
+    "checkFailed": "Impossible de vérifier les mises à jour (réseau indisponible ou canal injoignable). Réessayez plus tard.",
+    "availableTitle": "Nouvelle version disponible : v{{version}}",
+    "availableBody": "Version actuelle : {{current}}",
+    "install": "Télécharger et installer",
+    "installing": "Installation de la mise à jour en cours…",
+    "progress": "{{percent}} % téléchargé",
+    "installed": "Mise à jour installée : redémarrage de l'application…",
+    "installFailed": "Échec de l'installation de la mise à jour. Réessayez plus tard.",
+    "dismiss": "Plus tard",
+    "notes": "Notes de version v2.0.0"
   }
 }
