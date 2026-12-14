@@ -183,7 +183,7 @@
   },
   "releaseNotes": {
     "button": "Notes de version",
-    "title": "Notes de version — NexusMigrate v1.2.7",
+    "title": "Notes de version — NexusMigrate v1.2.8",
     "loading": "Chargement des notes de version…",
     "close": "Fermer"
   },
@@ -314,11 +314,15 @@
   "pdf": {
     "button": "Rapport PDF (paysage)",
     "generating": "Génération du rapport PDF…",
-    "done": "Rapport PDF généré.",
+    "done": "Rapport PDF enregistré.",
+    "savedIn": "Emplacement :",
+    "open": "Ouvrir le PDF",
+    "reveal": "Révéler dans l'Explorateur",
+    "downloaded": "Rapport téléchargé ({{path}}) — voir le dossier Téléchargements du navigateur.",
     "error": "Échec de la génération du rapport PDF.",
     "page": "Page",
     "generatedAt": "Généré le",
-    "appVersion": "NexusMigration v1.2.7 — Rapport paysage A4",
+    "appVersion": "NexusMigration v1.2.8 — Rapport paysage A4",
     "historyTitle": "Historique",
     "auditTitle": "Audit",
     "orgTitle": "Diagnostic & Préconisations",

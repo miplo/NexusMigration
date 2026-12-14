@@ -1,4 +1,4 @@
-# NexusMigration — v1.2.7
+# NexusMigration — v1.2.8
 
 **NexusMigration** (by SYNÍR Studio) is a Windows desktop application
 (Tauri v2 · Rust · React 19 · TypeScript) dedicated to **auditing SMB file
@@ -109,6 +109,10 @@ pre-check stage.
   button stays visible but disabled** (v1.2.6). Since v1.2.7 each page can
   be exported as a **faithful landscape A4 PDF report** (`pdf.*` button) and
   the home-page **pre-scan result survives restarts** like the other pages.
+  Since v1.2.8 the generated PDF is **saved explicitly in the user's Downloads
+  folder** (backend command `save_pdf_report`, timestamped file name) and the
+  success banner shows the **full path as a clickable link** (open in the
+  default viewer) plus a "Reveal in Explorer" button.
 
 ## Installation & development
 
@@ -135,6 +139,39 @@ data directory (`app_data_dir`), tables `sessions`, `scanned_files`,
 `classification_rules`, `session_reports`, `prescan_reports`.
 
 ## Release notes
+
+### v1.2.8 — Empty-PDF fix & explicit report location (clickable path)
+
+- **Empty PDF reports fixed** — the v1.2.7 landscape exports produced
+  visually blank pages: the `html-to-image` `filter` option expects an
+  *inclusion* predicate (a node is cloned only when the filter returns
+  `true`), but `pdfReport.ts` passed the *exclusion* predicate
+  (`isExcluded`) directly — every ordinary element (and its whole subtree,
+  text included) was rejected, leaving only the white background and border
+  of each block. The filter is now the correct inverse (`isIncluded`), and a
+  near-blank guard (`isNearlyBlank`) refuses — with an explicit error — any
+  capture that comes out quasi-white despite visible text, so this class of
+  regression can never silently produce a blank report again.
+- **PDFs saved to a known location, with a clickable path** — the opaque
+  WebView2 browser download (`doc.save()`) is replaced by an explicit save:
+  `exportNodesToLandscapePdf` now returns the PDF `Blob` + a timestamped file
+  name (`nexusmigration-<page>-<AAAA-MM-JJ_HH-mm-ss>.pdf`), the frontend
+  sends the bytes (base64) to the new backend command
+  `save_pdf_report(file_name, content_base64)`, which writes the file into
+  the user's **Downloads** folder (`download_dir()`, falling back to
+  `document_dir()` then `app_data_dir()`), sanitises the name, forces the
+  `.pdf` extension and adds a ` (2)`, ` (3)`… suffix on collision — an
+  earlier report is never overwritten. The success banner shows the **full
+  absolute path as a clickable link** (opens the PDF in the default viewer,
+  `opener:allow-open-path`) plus a **"Reveal in Explorer"** button
+  (`opener:allow-reveal-item-in-dir`); outside Tauri (browser preview) the
+  export falls back to a classic download with an explanatory message.
+- **Version bumped to `1.2.8`** (`package.json`, `package-lock.json`,
+  `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`);
+  FR/EN locales completed (`pdf.savedIn`, `pdf.open`, `pdf.reveal`,
+  `pdf.downloaded`, `pdf.appVersion`, release-notes titles). New Rust
+  dependency `base64 = "0.23"` (decoding) and 4 unit tests for
+  `write_pdf_report` / `sanitize_pdf_file_name`.
 
 ### v1.2.7 — Persisted home-page pre-scan & faithful landscape PDF exports
 

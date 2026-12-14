@@ -12,6 +12,14 @@ import { jsPDF } from "jspdf";
  * Chaque page reÃ§oit un en-tÃªte (titre + date) et un pied (app + pagination).
  */
 
+/** Résultat d'un export PDF : le document généré, prêt à être enregistré. */
+export interface PdfReportResult {
+  /** Contenu binaire du PDF (à enregistrer par l'appelant, cf. `App.tsx`). */
+  blob: Blob;
+  /** Nom de fichier proposé, horodaté (ex. `nexusmigration-historique-2026-12-14_15-04-05.pdf`). */
+  fileName: string;
+}
+
 export interface PdfReportOptions {
   /** Titre affichÃ© dans l'en-tÃªte du PDF (dÃ©jÃ  traduit par l'appelant). */
   title: string;
@@ -31,19 +39,76 @@ const MARGIN = 10; // mm
 const HEADER_H = 12; // mm (titre + date)
 const FOOTER_H = 10; // mm (nom app + pagination)
 
-/** NÅ“uds exclus de la capture : tout contrÃ´le interactif et les Ã©lÃ©ments
- * explicitement marquÃ©s `data-pdf-exclude`. */
+/**
+ * Prédicat d'exclusion des éléments interactifs (boutons, champs, listes
+ * déroulantes…) et des éléments marqués `data-pdf-exclude` (bouton « Exporter
+ * en PDF » lui-même, infobulles d'aide…).
+ *
+ * V1.2.8 — correction du bug « PDF vides » : l'option `filter` de
+ * `html-to-image` attend un prédicat de CONSERVATION — un nœud est cloné
+ * seulement si `filter(node)` retourne `true` (`clone-node.js` :
+ * `if (!isRoot && options.filter && !options.filter(node)) return null`).
+ * La version précédente passait directement ce prédicat d'exclusion comme
+ * `filter`, inversant la sémantique : tous les éléments ordinaires (et leurs
+ * sous-arbres, textes compris) étaient rejetés, et la capture ne contenait
+ * plus que le fond blanc et la bordure du bloc → PDF visuellement vide.
+ */
 function isExcluded(node: Node): boolean {
-  if (node.nodeType !== Node.ELEMENT_NODE) return true;
+  if (node.nodeType !== Node.ELEMENT_NODE) return false;
   const el = node as HTMLElement;
   if (el.hasAttribute("data-pdf-exclude")) return true;
   const tag = el.tagName;
   return tag === "BUTTON" || tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA";
 }
 
+/** Prédicat de conservation attendu par `html-to-image` (voir `isExcluded`). */
+function isIncluded(node: Node): boolean {
+  return !isExcluded(node);
+}
+
 function sanitizeFileName(name: string): string {
   const cleaned = name.replace(/[\\/:*?"<>|]/g, "-").trim();
   return cleaned.length > 0 ? cleaned : "nexusmigration";
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+/**
+ * Nom de fichier du rapport, horodaté à la seconde
+ * (`nexusmigration-<page>-2026-12-14_15-04-05.pdf`) : chaque génération
+ * produit un fichier distinct dans le dossier de dépôt, sans jamais écraser
+ * un rapport précédent.
+ */
+function timestampedFileName(base: string): string {
+  const now = new Date();
+  const stamp =
+    `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}` +
+    `_${pad2(now.getHours())}-${pad2(now.getMinutes())}-${pad2(now.getSeconds())}`;
+  return `${sanitizeFileName(base)}-${stamp}.pdf`;
+}
+
+/**
+ * Détecte une image de capture quasi intégralement blanche (moins de 0,5 %
+ * de pixels non blancs, échantillonnage par pas de 16 px) : signature du bug
+ * v1.2.7 où le filtre inversé ne laissait subsister que fond et bordure.
+ */
+function isNearlyBlank(img: HTMLImageElement): boolean {
+  const canvas = document.createElement("canvas");
+  canvas.width = img.width;
+  canvas.height = img.height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return false;
+  ctx.drawImage(img, 0, 0);
+  const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  let nonWhite = 0;
+  let sampled = 0;
+  for (let i = 0; i < data.length; i += 4 * 16) {
+    sampled += 1;
+    if (!(data[i] === 255 && data[i + 1] === 255 && data[i + 2] === 255)) nonWhite += 1;
+  }
+  return sampled > 0 && nonWhite / sampled < 0.005;
 }
 
 function loadImage(src: string): Promise<HTMLImageElement> {
@@ -90,7 +155,7 @@ function stampHeaderFooter(
 export async function exportNodesToLandscapePdf(
   nodes: HTMLElement[],
   options: PdfReportOptions,
-): Promise<void> {
+): Promise<PdfReportResult> {
   const visible = nodes.filter((n) => n.offsetParent !== null || n === document.body);
   if (visible.length === 0) throw new Error("Aucun contenu visible Ã  exporter.");
 
@@ -115,9 +180,20 @@ export async function exportNodesToLandscapePdf(
       pixelRatio: 2,
       cacheBust: true,
       backgroundColor: "#ffffff",
-      filter: isExcluded,
+      // `html-to-image` conserve les nœuds pour lesquels le filtre retourne
+      // `true` : on lui passe donc le prédicat inverse de `isExcluded`
+      // (bug corrigé en v1.2.8 — voir le commentaire de `isExcluded`).
+      filter: isIncluded,
     });
     const img = await loadImage(dataUrl);
+    // Garde anti-régression (v1.2.8) : une capture quasi blanche alors que le
+    // bloc contient du texte visible signifie que la capture a échoué (filtre
+    // inversé, styles non résolus…) — mieux vaut échouer explicitement que de
+    // produire un PDF vide trompeur. Le seuil est large pour ne jamais
+    // rejeter un bloc légitimement clair (ex. tableau quasi vide).
+    if (node.innerText.trim() !== "" && isNearlyBlank(img)) {
+      throw new Error("NexusMigrate PDF : capture DOM quasi vide malgré du contenu visible (capture refusée).");
+    }
     const mmPerPx = contentW / img.width;
     const renderedH = img.height * mmPerPx;
 
@@ -160,5 +236,12 @@ export async function exportNodesToLandscapePdf(
     stampHeaderFooter(doc, options, i, pageCount);
   }
 
-  doc.save(`${sanitizeFileName(options.fileName)}.pdf`);
+  // V1.2.8 — plus de `doc.save()` (téléchargement WebView2 opaque, emplacement
+  // inconnu de l'utilisateur) : le `Blob` est retourné à l'appelant qui
+  // l'enregistre via le backend Tauri (`save_pdf_report`, dans le dossier
+  // Téléchargements) et affiche le chemin complet avec lien d'ouverture.
+  return {
+    blob: doc.output("blob"),
+    fileName: timestampedFileName(options.fileName),
+  };
 }
