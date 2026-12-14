@@ -12,6 +12,7 @@ import type {
   OrgDiagnosticReport,
   PrescanEntry,
   PrescanResults,
+  ProjectionProgressPayload,
   ProjectionSummary,
   RecoveryInfo,
   RemediationMode,
@@ -296,6 +297,10 @@ function App() {
   // V1.2.1 — projection cible SharePoint (matrice de classification par pôles).
   const [projection, setProjection] = useState<ProjectionSummary | null>(null);
   const [projectionLoading, setProjectionLoading] = useState(false);
+  // V1.2.3 — indicateur d'activité temps réel de la projection cible :
+  // événements `projection-progress` relayés depuis `projector.rs` (barre
+  // animée + spinner + étape + compteur dans le panneau projection).
+  const [projectionProgress, setProjectionProgress] = useState<ProjectionProgressPayload | null>(null);
   const [projectionExportPath, setProjectionExportPath] = useState("");
   const [projectionExportSuccess, setProjectionExportSuccess] = useState<string | null>(null);
   const [rules, setRules] = useState<ClassificationRule[]>([]);
@@ -307,6 +312,7 @@ function App() {
   const [releaseNotes, setReleaseNotes] = useState<string | null>(null);
   const [sessionToDelete, setSessionToDelete] = useState<Session | null>(null);
   const [isDeletingSession, setIsDeletingSession] = useState(false);
+  const selectedSessionIdRef = useRef<number | null>(null);
   const scanningRef = useRef(false);
   const lastProgressRef = useRef<ScanProgressPayload | null>(null);
 
@@ -342,6 +348,46 @@ function App() {
       setIssues([]);
     } finally {
       setLoadingIssues(false);
+    }
+  }, []);
+
+  // V1.2.4 — rechargement des rapports persistés par session (table
+  // `session_reports`) : diagnostic (onglet « Diagnostic & Préconisations »)
+  // et résumé de projection (onglet « Architecture cible SharePoint »),
+  // exactement comme les anomalies d'audit (`get_audit_issues`) et les
+  // fichiers DLP (`list_sensitive_files`). Sans recalcul : les calculs
+  // lourds ne sont relancés que sur action explicite de l'utilisateur.
+  // Garde anti-course : un résultat n'est appliqué que si la session est
+  // toujours la sélection courante au moment de la réponse.
+  const loadOrgReport = useCallback(async (sessionId: number) => {
+    try {
+      const data = await invoke<OrgDiagnosticReport | null>("get_org_report", {
+        sessionId: String(sessionId),
+      });
+      if (selectedSessionIdRef.current !== sessionId) return;
+      setOrgReport((prev) => {
+        if (prev && prev.session_id !== sessionId) return prev;
+        return data;
+      });
+    } catch {
+      if (selectedSessionIdRef.current !== sessionId) return;
+      setOrgReport((prev) => (prev && prev.session_id !== sessionId ? prev : null));
+    }
+  }, []);
+
+  const loadProjectionSummary = useCallback(async (sessionId: number) => {
+    try {
+      const data = await invoke<ProjectionSummary | null>("get_projection_summary", {
+        sessionId: String(sessionId),
+      });
+      if (selectedSessionIdRef.current !== sessionId) return;
+      setProjection((prev) => {
+        if (prev && prev.session_id !== sessionId) return prev;
+        return data;
+      });
+    } catch {
+      if (selectedSessionIdRef.current !== sessionId) return;
+      setProjection((prev) => (prev && prev.session_id !== sessionId ? prev : null));
     }
   }, []);
 
@@ -383,6 +429,32 @@ function App() {
       unlisten?.();
     };
   }, [orgLoading, selectedSessionId]);
+
+  // V1.2.3 — indicateur d'activité temps réel de la projection cible :
+  // événements `projection-progress` émis depuis `projector.rs` (relais
+  // Tauri dans `lib.rs`). Filtrés par session et ignorés hors projection active.
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let cancelled = false;
+    listen<ProjectionProgressPayload>("projection-progress", (event) => {
+      if (selectedSessionId !== null && event.payload.session_id !== selectedSessionId) return;
+      setProjectionProgress((prev) => {
+        if (!prev && !projectionLoading) return prev;
+        return event.payload;
+      });
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {
+        /* écoute non disponible : le spinner local prend le relais */
+      });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [projectionLoading, selectedSessionId]);
 
   useEffect(() => {
     let unlisten: (() => void) | null = null;
@@ -468,8 +540,17 @@ function App() {
     try {
       const sessionId = await invoke<number>("start_scan", { sourcePath: path });
       setSelectedSessionId(sessionId);
+      selectedSessionIdRef.current = sessionId;
+      // V1.2.4 — vidage des rapports d'une éventuelle session précédente,
+      // puis même chargement complet que pour une sélection dans
+      // l'historique (diagnostic + projection persistés).
+      setOrgReport(null);
+      setProjection(null);
       await loadSessions();
-      await loadAuditIssues(sessionId); void loadSensitiveFiles(sessionId);
+      await loadAuditIssues(sessionId);
+      void loadSensitiveFiles(sessionId);
+      void loadOrgReport(sessionId);
+      void loadProjectionSummary(sessionId);
     } catch (e) {
       setError(toErrorMessage(e));
       setScanState("finished");
@@ -520,9 +601,18 @@ function App() {
 
   async function handleSelectSession(sessionId: number) {
     setSelectedSessionId(sessionId);
+    selectedSessionIdRef.current = sessionId;
     setIssues([]);
     setOrgReport(null);
-    await loadAuditIssues(sessionId); void loadSensitiveFiles(sessionId);
+    // V1.2.4 — vide aussi le résumé de projection et recharge les rapports
+    // persistés de la session sélectionnée (diagnostic + projection), sans
+    // recalcul : les trois onglets reflètent dynamiquement la ligne
+    // d'historique choisie, y compris après réouverture du logiciel.
+    setProjection(null);
+    await loadAuditIssues(sessionId);
+    void loadSensitiveFiles(sessionId);
+    void loadOrgReport(sessionId);
+    void loadProjectionSummary(sessionId);
   }
 
   /** Suppression d'une session (v1.2.0) : cascade backend transactionnelle,
@@ -538,9 +628,13 @@ function App() {
       setSessionToDelete(null);
       if (selectedSessionId === deletedId) {
         setSelectedSessionId(null);
+        selectedSessionIdRef.current = null;
         setIssues([]);
         setSensitiveFiles([]);
         setOrgReport(null);
+        // V1.2.4 — le résumé de projection de la session supprimée doit
+        // disparaître avec elle (ainsi que son snapshot en base).
+        setProjection(null);
         setApplyReport(null);
       }
       await loadSessions();
@@ -602,6 +696,17 @@ function App() {
   async function handleRunProjection() {
     if (selectedSessionId === null) return;
     setProjectionLoading(true);
+    // V1.2.3 — amorce l'indicateur d'activité (même patron que le ROT) :
+    // le listener `projection-progress` prend ensuite le relais dès la
+    // première étape backend (classification).
+    setProjectionProgress({
+      session_id: selectedSessionId,
+      step: "classifying",
+      percent: 0,
+      files_processed: 0,
+      total_files: 0,
+      finished: false,
+    });
     setProjectionExportSuccess(null);
     setError(null);
     try {
@@ -1288,6 +1393,7 @@ function App() {
             selectedSessionId={selectedSessionId}
             projection={projection}
             projectionLoading={projectionLoading}
+            projectionProgress={projectionProgress}
             onRun={() => void handleRunProjection()}
             rules={rules}
             rulesOpen={rulesOpen}
@@ -1470,6 +1576,7 @@ function OrgDiagnosticPanel({ t, selectedSessionId, orgReport, orgLoading, orgPr
       )
         : !orgReport ? <p className="mt-3 text-sm text-neutral-500">{t("org.empty")}</p> : (
         <>
+          <p className="mt-3 text-xs text-neutral-500">{t("org.generatedAt", { date: formatDate(orgReport.generated_at) })}</p>
           <div className="mt-4 grid gap-3 md:grid-cols-4">
             <div className="rounded-lg border border-neutral-200 bg-neutral-50 p-3"><p className="flex items-center gap-2 text-xs text-neutral-500">{t("org.kpiUsefulTitle")} <HelpTooltip text={t("help.usefulVsGross")} /></p><p className="mt-1 text-lg font-semibold">{formatBytes(orgReport.useful_size_bytes)}</p><p className="text-xs text-neutral-500">{t("org.kpiUsefulSub", { total: formatBytes(orgReport.total_size_bytes), files: orgReport.total_files.toLocaleString() })}</p></div>
             <div className="rounded-lg border border-amber-200 bg-amber-50 p-3"><p className="flex items-center gap-2 text-xs text-neutral-500">{t("org.kpiRotTitle")} <HelpTooltip text={t("help.rot")} /></p><p className="mt-1 text-lg font-semibold">{formatBytes(orgReport.rot.reclaimable_bytes)} ({orgReport.rot_percent.toFixed(1)} %)</p><p className="text-xs text-neutral-600">{t("org.kpiRotSub", { dup: formatBytes(orgReport.rot.duplicate_wasted_bytes), obs: formatBytes(orgReport.rot.obsolete_bytes), triv: formatBytes(orgReport.rot.trivial_bytes) })}</p></div>
@@ -1781,6 +1888,8 @@ interface TargetProjectionPanelProps {
   selectedSessionId: number | null;
   projection: ProjectionSummary | null;
   projectionLoading: boolean;
+  /** V1.2.3 — dernière progression reçue via `projection-progress` (indicateur d'activité). */
+  projectionProgress: ProjectionProgressPayload | null;
   onRun: () => void;
   rules: ClassificationRule[];
   rulesOpen: boolean;
@@ -1792,7 +1901,13 @@ interface TargetProjectionPanelProps {
   setProjectionExportPath: React.Dispatch<React.SetStateAction<string>>;
   projectionExportSuccess: string | null;
   onExport: () => void;
-  /** V1.2.2 — verrou d'opération unique : désactive le lancement de la projection. */
+  /**
+   * V1.2.2 — verrou d'opération unique : désactive le lancement de la
+   * projection. V1.2.3 — n'empêche **pas** l'édition de la matrice des
+   * pôles pendant le calcul (le backend ne tient plus le verrou DB pendant
+   * le calcul/dédoublonnage) : les changements s'appliquent au prochain
+   * lancement, l'entrée de projection étant chargée une fois au départ.
+   */
   disabled?: boolean;
 }
 
@@ -1848,6 +1963,28 @@ function TargetProjectionPanel(props: TargetProjectionPanelProps) {
         </button>
       </div>
 
+      {/* V1.2.3 — indicateur d'activité temps réel de la projection : spinner,
+          étape courante (classification / dédoublonnage / persistance),
+          barre animée et compteur de fichiers. Même patron visuel que le
+          diagnostic organisationnel (orgProgress). */}
+      {props.projectionLoading ? (
+        <div className="mt-4 rounded-lg border border-neutral-200 bg-neutral-50 p-4" role="status" aria-live="polite">
+          <div className="flex items-center gap-3">
+            <span className="inline-block h-5 w-5 animate-spin rounded-full border-2 border-neutral-300 border-t-neutral-900" aria-hidden="true" />
+            <p className="text-sm font-medium">{t("projectionProgress.title")}</p>
+          </div>
+          <p className="mt-2 text-sm text-neutral-600">{props.projectionProgress ? t(`projectionProgress.${props.projectionProgress.step}`, { defaultValue: t("projection.running") }) : t("projection.running")}</p>
+          <div className="mt-3 h-2 overflow-hidden rounded-full bg-neutral-200" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(props.projectionProgress?.percent ?? 0)}>
+            <div className="h-full rounded-full bg-neutral-900 transition-[width] duration-300" style={{ width: `${Math.max(0, Math.min(100, props.projectionProgress?.percent ?? 0))}%` }} />
+          </div>
+          <p className="mt-2 text-xs text-neutral-500">
+            {props.projectionProgress ? `${Math.round(props.projectionProgress.percent)} %` : ""}
+            {props.projectionProgress && props.projectionProgress.total_files > 0 ? ` · ${t("projectionProgress.filesProcessed", { processed: props.projectionProgress.files_processed.toLocaleString(), total: props.projectionProgress.total_files.toLocaleString() })}` : ""}
+          </p>
+          <p className="mt-2 text-xs text-neutral-500">{t("projectionProgress.matrixHint")}</p>
+        </div>
+      ) : null}
+
       <button
         type="button"
         onClick={() => props.setRulesOpen((prev) => !prev)}
@@ -1861,6 +1998,10 @@ function TargetProjectionPanel(props: TargetProjectionPanelProps) {
       {props.rulesOpen ? (
         <div className="mt-3 rounded-lg border border-neutral-200 bg-neutral-50 p-3">
           <p className="text-xs text-neutral-500">{t("projection.configureHint")}</p>
+          {/* V1.2.3 — la matrice reste éditable pendant le calcul de la
+              projection (backend sans verrou DB prolongé) ; les changements
+              sont pris en compte au prochain lancement. */}
+          <p className="mt-1 text-xs text-neutral-500">{t("projectionProgress.matrixHint")}</p>
           {props.rulesLoading ? (
             <p className="mt-2 text-sm text-neutral-500">{t("common.loading")}</p>
           ) : (
@@ -1923,6 +2064,7 @@ function TargetProjectionPanel(props: TargetProjectionPanelProps) {
         )
       ) : (
         <>
+          <p className="mt-3 text-xs text-neutral-500">{t("projection.generatedAt", { date: formatDate(projection.generated_at) })}</p>
           <div className="mt-4 grid gap-3 md:grid-cols-3 lg:grid-cols-6">
             <div className="rounded-lg border border-neutral-200 bg-neutral-50 p-3">
               <p className="text-xs text-neutral-500">{t("projection.totalToMigrate")}</p>
