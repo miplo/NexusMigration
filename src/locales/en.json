@@ -50,6 +50,7 @@
     "exportCsvPathRequired": "Enter the destination CSV file.",
     "exportCsvSuccess": "Report exported ({{count}} rows): {{path}}",
     "applyRemediation": "Apply fixes",
+    "applyRemediationDisabled": "Applying fixes is disabled in v1.2.6.",
     "applyModeLabel": "Application mode",
     "applyModeCopy": "Copy to a sanitized target folder",
     "applyModeRename": "Rename in place",
@@ -182,7 +183,7 @@
   },
   "releaseNotes": {
     "button": "Release notes",
-    "title": "Release notes — NexusMigrate v1.2.5",
+    "title": "Release notes — NexusMigrate v1.2.6",
     "loading": "Loading release notes…",
     "close": "Close"
   },

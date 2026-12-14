@@ -1,4 +1,4 @@
-# NexusMigration — v1.2.5
+# NexusMigration — v1.2.6
 
 **NexusMigration** (by SYNÍR Studio) is a Windows desktop application
 (Tauri v2 · Rust · React 19 · TypeScript) dedicated to **auditing SMB file
@@ -101,10 +101,12 @@ pre-check stage.
   explanatory `title` tooltip) until a history row is selected — and the
   app falls back to History if the selection disappears (e.g. session
   deletion). A successful scan automatically switches to the Audit page
-  of the new session. Each tab/page carries its own **pastel colour**
-  (History sky blue, Audit soft amber, Diagnostics water green,
-  Architecture lavender violet) on the tab buttons, section cards and
-  primary actions.
+  of the new session. Since v1.2.6 each page carries its **pastel colour
+  as the page background** (History soft sky blue, Audit soft yellow,
+  Diagnostics water green, Architecture lavender violet) behind
+  **white/grey content blocks**; the tab buttons and primary actions keep
+  their matching accent colour. In the Audit page the **"Apply fixes"
+  button stays visible but disabled** (v1.2.6).
 
 ## Installation & development
 
@@ -132,6 +134,30 @@ data directory (`app_data_dir`), tables `sessions`, `scanned_files`,
 
 ## Release notes
 
+### v1.2.6 — "Apply fixes" disabled & pastel page backgrounds
+
+- **"Apply fixes" button left visible but disabled** — on the Audit page
+  the button (`audit.applyRemediation`) now always renders `disabled`
+  (greyed, `not-allowed` cursor) with the explanatory tooltip
+  "Applying fixes is disabled in v1.2.6." (`audit.applyRemediationDisabled`,
+  FR/EN). The backend command, confirmation modal and execution report
+  are kept intact and unreachable — re-enabling later only takes removing
+  the `disabled` attribute.
+- **Pastel colours moved from blocks to page backgrounds** — the `<main>`
+  background now follows the active tab (History soft sky blue `bg-sky-100`,
+  Audit soft yellow `bg-amber-100`, Diagnostics water green `bg-emerald-100`,
+  Architecture lavender violet `bg-violet-100`): the colour sits **behind**
+  the content instead of tinting it. Content blocks are white/grey on every
+  page: section cards `bg-white` / `border-neutral-200`, section titles
+  neutral, KPI tiles `bg-neutral-50`, selected history row grey. The tab
+  buttons and primary actions keep their accent colour as the page marker;
+  semantic colours are unchanged (DLP/severity badges, charts, success and
+  error banners).
+- **Version bumped to `1.2.6`** (`package.json`, `package-lock.json`,
+  `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`);
+  FR/EN locales completed (`audit.applyRemediationDisabled`, release-notes
+  titles).
+
 ### v1.2.5 — History-default navigation, locked tabs & pastel pages
 
 - **History is now the default, exclusive tab** — on startup the app opens
@@ -154,7 +180,8 @@ data directory (`app_data_dir`), tables `sessions`, `scanned_files`,
 - **Pastel colour per page** — History sky blue, Audit soft amber/coral,
   Diagnostics water green, Architecture lavender violet: applied to the
   tab buttons (active/inactive states), section cards, headings, primary
-  action buttons and the selected history row.
+  action buttons and the selected history row. (Since v1.2.6 the colours
+  live on the page backgrounds instead, with white/grey blocks.)
 - **Auto-switch to Audit after a scan** — a successful scan lands
   directly on the Audit page of the newly created session.
 - **Version bumped to `1.2.5`** (`package.json`, `package-lock.json`,
