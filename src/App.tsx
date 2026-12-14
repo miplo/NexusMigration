@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import HelpTooltip from "./components/HelpTooltip";
@@ -39,6 +40,27 @@ type ScanState = "idle" | "running" | "finished";
 
 function toErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** V1.2.8 — encode un `Blob` en base64 (transfert au backend Tauri, `save_pdf_report`). */
+async function blobToBase64(blob: Blob): Promise<string> {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let binary = "";
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+  }
+  return btoa(binary);
+}
+
+/** V1.2.8 — repli navigateur (hors Tauri) : téléchargement classique du `Blob`. */
+function downloadBlob(blob: Blob, fileName: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = fileName;
+  a.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function formatBytes(bytes: number): string {
@@ -299,7 +321,9 @@ function App() {
   const [prescanDone, setPrescanDone] = useState<string | null>(null);
   // V1.2.7 — export PDF paysage fidèle de la page active (capture DOM réelle).
   const [pdfGeneratingView, setPdfGeneratingView] = useState<string | null>(null);
+  // V1.2.8 — chemin absolu du dernier PDF enregistré (affiché cliquable).
   const [pdfFeedback, setPdfFeedback] = useState<string | null>(null);
+  const [pdfSavedPath, setPdfSavedPath] = useState<string | null>(null);
   const [pdfError, setPdfError] = useState<string | null>(null);
   // V1.2.1 — chevron de glissement : replier le bandeau figé vers le haut
   // pour dégager l'espace vertical (glisser = basculer, voir handleStickyDrag).
@@ -927,18 +951,53 @@ function App() {
     if (pdfGeneratingView) return;
     const nodes = Array.from(document.querySelectorAll<HTMLElement>(`[data-pdf-root="${view}"]`));
     if (nodes.length === 0) { setPdfError(t("pdf.error")); return; }
-    setPdfGeneratingView(view); setPdfFeedback(null); setPdfError(null);
+    setPdfGeneratingView(view); setPdfFeedback(null); setPdfError(null); setPdfSavedPath(null);
     try {
-      await exportNodesToLandscapePdf(nodes, {
+      const { blob, fileName } = await exportNodesToLandscapePdf(nodes, {
         title: t(`pdf.${view}Title`),
         fileName: `nexusmigration-${view}`,
         footerText: t("pdf.appVersion"),
         pageLabel: t("pdf.page"),
         generatedAtLabel: t("pdf.generatedAt"),
       });
-      setPdfFeedback(t("pdf.done"));
+      // V1.2.8 — enregistrement explicite dans le dossier Téléchargements via
+      // le backend (remplace le `doc.save()` opaque de la WebView2) : le
+      // chemin absolu retourné est affiché avec lien d'ouverture.
+      if (isTauri()) {
+        const contentBase64 = await blobToBase64(blob);
+        const savedPath = await invoke<string>("save_pdf_report", {
+          fileName,
+          contentBase64,
+        });
+        setPdfSavedPath(savedPath);
+        setPdfFeedback(t("pdf.done"));
+      } else {
+        // Hors Tauri (aperçu navigateur) : téléchargement classique.
+        downloadBlob(blob, fileName);
+        setPdfFeedback(t("pdf.downloaded", { path: fileName }));
+      }
     } catch { setPdfError(t("pdf.error")); }
     finally { setPdfGeneratingView(null); }
+  }
+
+  /** V1.2.8 — ouvre le dernier PDF enregistré (application par défaut). */
+  async function handleOpenPdf() {
+    if (!pdfSavedPath) return;
+    try {
+      await openPath(pdfSavedPath);
+    } catch (e) {
+      setPdfError(toErrorMessage(e));
+    }
+  }
+
+  /** V1.2.8 — révèle le dernier PDF dans l'Explorateur Windows. */
+  async function handleRevealPdf() {
+    if (!pdfSavedPath) return;
+    try {
+      await revealItemInDir(pdfSavedPath);
+    } catch (e) {
+      setPdfError(toErrorMessage(e));
+    }
   }
 
   const pdfButton = (view: "history" | "audit" | "org" | "projection") => (
@@ -1049,7 +1108,29 @@ function App() {
           {pdfGeneratingView ? (
             <p className="rounded-lg bg-neutral-50 px-3 py-2 text-sm text-neutral-700" role="status">{t("pdf.generating")}</p>
           ) : pdfFeedback ? (
-            <p className="rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-700">{pdfFeedback}</p>
+            <div className="flex flex-wrap items-center gap-2 rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-700" role="status">
+              <span>{pdfFeedback}</span>
+              {pdfSavedPath ? (
+                <>
+                  <span>{t("pdf.savedIn")}</span>
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenPdf()}
+                    title={pdfSavedPath}
+                    className="max-w-full break-all font-medium text-emerald-900 underline decoration-dotted underline-offset-2 hover:text-emerald-700"
+                  >
+                    {pdfSavedPath}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleRevealPdf()}
+                    className="rounded-lg border border-emerald-300 bg-white px-2 py-1 text-xs font-medium text-emerald-900 hover:bg-emerald-100"
+                  >
+                    {t("pdf.reveal")}
+                  </button>
+                </>
+              ) : null}
+            </div>
           ) : pdfError ? (
             <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{pdfError}</p>
           ) : null}

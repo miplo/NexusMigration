@@ -183,7 +183,7 @@
   },
   "releaseNotes": {
     "button": "Release notes",
-    "title": "Release notes — NexusMigrate v1.2.7",
+    "title": "Release notes — NexusMigrate v1.2.8",
     "loading": "Loading release notes…",
     "close": "Close"
   },
@@ -314,11 +314,15 @@
   "pdf": {
     "button": "PDF report (landscape)",
     "generating": "Generating PDF report…",
-    "done": "PDF report generated.",
+    "done": "PDF report saved.",
+    "savedIn": "Location:",
+    "open": "Open the PDF",
+    "reveal": "Reveal in Explorer",
+    "downloaded": "Report downloaded ({{path}}) — see the browser's Downloads folder.",
     "error": "Failed to generate the PDF report.",
     "page": "Page",
     "generatedAt": "Generated on",
-    "appVersion": "NexusMigration v1.2.7 — A4 landscape report",
+    "appVersion": "NexusMigration v1.2.8 — A4 landscape report",
     "historyTitle": "History",
     "auditTitle": "Audit",
     "orgTitle": "Diagnostics & Recommendations",

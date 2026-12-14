@@ -559,6 +559,122 @@ fn delete_session(session_id: String, state: State<'_, AppState>) -> Result<bool
         .map_err(|e| format!("Échec suppression session {id} : {e}"))
 }
 
+/// V1.2.8 — enregistre un rapport PDF généré côté frontend (capture DOM +
+/// jsPDF) dans le dossier de téléchargements de l'utilisateur et retourne le
+/// chemin complet du fichier écrit.
+///
+/// Avant cette commande, le frontend utilisait `doc.save()` (téléchargement
+/// navigateur) : dans la WebView2 Tauri, l'emplacement de dépôt est opaque
+/// et aucun chemin n'est connaissable par l'interface — l'utilisateur ne
+/// savait ni où le PDF avait atterri, ni comment l'ouvrir. Désormais le
+/// frontend envoie les octets (base64) et le nom horodaté au backend, qui
+/// écrit le fichier dans `download_dir()` (repli `document_dir()` puis
+/// `app_data_dir()`) et retourne le chemin absolu, affiché cliquable dans
+/// l'interface (bouton d'ouverture + révélation dans l'Explorateur).
+///
+/// Le nom proposé est assaini (composante de chemin seule, extension `.pdf`
+/// forcée) et, en cas de collision, un suffixe `(2)`, `(3)`… est ajouté :
+/// un rapport précédemment généré n'est jamais écrasé silencieusement.
+///
+/// # Errors
+/// Erreur si aucun dossier de destination n'est disponible, si le contenu
+/// base64 est illisible/vide ou si l'écriture du fichier échoue.
+#[tauri::command]
+fn save_pdf_report(
+    app: tauri::AppHandle,
+    file_name: String,
+    content_base64: String,
+) -> Result<String, String> {
+    write_pdf_report(
+        app.path()
+            .download_dir()
+            .ok()
+            .filter(|p| !p.as_os_str().is_empty())
+            .as_deref(),
+        app.path()
+            .document_dir()
+            .ok()
+            .filter(|p| !p.as_os_str().is_empty())
+            .as_deref(),
+        app.path().app_data_dir().ok().as_deref(),
+        &file_name,
+        &content_base64,
+    )
+}
+
+/// Cœur testable de `save_pdf_report` : choisit le premier dossier de
+/// destination disponible (Téléchargements, sinon Documents, sinon dossier
+/// de données de l'application), décode le contenu base64 et écrit le PDF
+/// sous un nom unique (suffixe `(n)` en cas de collision).
+fn write_pdf_report(
+    download_dir: Option<&std::path::Path>,
+    document_dir: Option<&std::path::Path>,
+    app_data_dir: Option<&std::path::Path>,
+    file_name: &str,
+    content_base64: &str,
+) -> Result<String, String> {
+    use base64::Engine as _;
+
+    let dir = [download_dir, document_dir, app_data_dir]
+        .into_iter()
+        .flatten()
+        .next()
+        .ok_or_else(|| "Aucun dossier de destination disponible pour le rapport PDF.".to_string())?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(content_base64.as_bytes())
+        .map_err(|e| format!("Contenu PDF illisible (base64) : {e}"))?;
+    if bytes.is_empty() {
+        return Err("Contenu PDF vide : aucun rapport généré.".to_string());
+    }
+    let name = sanitize_pdf_file_name(file_name);
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("Création du dossier de rapports impossible ({}): {e}", dir.display()))?;
+    let mut candidate = dir.join(&name);
+    let mut counter = 2u32;
+    while candidate.exists() {
+        let stem = name.strip_suffix(".pdf").unwrap_or(&name);
+        candidate = dir.join(format!("{stem} ({counter}).pdf"));
+        counter += 1;
+    }
+    std::fs::write(&candidate, &bytes)
+        .map_err(|e| format!("Écriture du rapport PDF impossible ({}): {e}", candidate.display()))?;
+    candidate
+        .to_str()
+        .map(str::to_string)
+        .ok_or_else(|| format!("Chemin du rapport PDF invalide : {}", candidate.display()))
+}
+
+/// Assainit le nom de fichier proposé par le frontend : ne conserve que la
+/// composante finale (jamais de traversal `../`), remplace les caractères
+/// interdits sous Windows (`\ / : * ? " < > |`) et les contrôles par `-`,
+/// et force l'extension `.pdf`.
+fn sanitize_pdf_file_name(file_name: &str) -> String {
+    let base = std::path::Path::new(file_name)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0')
+                || c.is_control()
+            {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.');
+    let stem = cleaned
+        .strip_suffix(".pdf")
+        .or_else(|| cleaned.strip_suffix(".PDF"))
+        .unwrap_or(cleaned);
+    let stem = stem.trim().trim_matches('.');
+    let stem = if stem.is_empty() { "nexusmigration-rapport" } else { stem };
+    format!("{stem}.pdf")
+}
+
 /// Retourne les notes de version de l'application (v1.2.0), lues depuis le
 /// `README.md` embarqué au build (`include_str!`) : la modale « ? » du
 /// frontend les affiche telles quelles.
@@ -1296,8 +1412,88 @@ pub fn run() {
             get_projection_summary,
             // V1.2.7 — persistance de la pré-analyse structurelle (accueil).
             get_latest_prescan,
-            get_prescan_for_session
+            get_prescan_for_session,
+            // V1.2.8 — enregistrement des rapports PDF dans Téléchargements.
+            save_pdf_report
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+// V1.2.8 — tests du cœur d'enregistrement des rapports PDF (`write_pdf_report`
+// + `sanitize_pdf_file_name`) : dossier de repli, décodage base64, unicité du
+// nom (jamais d'écrasement) et assainissement du nom proposé.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine as _;
+
+    fn b64(payload: &[u8]) -> String {
+        base64::engine::general_purpose::STANDARD.encode(payload)
+    }
+
+    #[test]
+    fn sanitize_pdf_file_name_normalizes() {
+        assert_eq!(sanitize_pdf_file_name("rapport.pdf"), "rapport.pdf");
+        assert_eq!(sanitize_pdf_file_name("Rapport.PDF"), "Rapport.pdf");
+        assert_eq!(sanitize_pdf_file_name("sans-extension"), "sans-extension.pdf");
+        // Traversal + séparateurs : seule la composante finale survit.
+        assert_eq!(sanitize_pdf_file_name("../evil.pdf"), "evil.pdf");
+        assert_eq!(sanitize_pdf_file_name("a/b\\c:d.pdf"), "c-d.pdf");
+        assert_eq!(sanitize_pdf_file_name(""), "nexusmigration-rapport.pdf");
+        assert_eq!(sanitize_pdf_file_name("..."), "nexusmigration-rapport.pdf");
+    }
+
+    #[test]
+    fn write_pdf_report_prefers_download_dir_and_never_overwrites() {
+        let tmp = tempfile::tempdir().unwrap();
+        let downloads = tmp.path().join("Downloads");
+        let documents = tmp.path().join("Documents");
+        let app_data = tmp.path().join("AppData");
+        let payload = b"%PDF-1.4 test";
+
+        let first = write_pdf_report(
+            Some(&downloads),
+            Some(&documents),
+            Some(&app_data),
+            "nexusmigration-historique-2026-12-14_15-04-05.pdf",
+            &b64(payload),
+        )
+        .unwrap();
+        assert!(first.starts_with(downloads.to_str().unwrap()), "chemin : {first}");
+        assert_eq!(std::fs::read(&first).unwrap(), payload);
+
+        // Même nom proposé (même seconde) : suffixe (2), jamais d'écrasement.
+        let second = write_pdf_report(
+            Some(&downloads),
+            Some(&documents),
+            Some(&app_data),
+            "nexusmigration-historique-2026-12-14_15-04-05.pdf",
+            &b64(payload),
+        )
+        .unwrap();
+        assert_ne!(first, second);
+        assert!(second.ends_with(" (2).pdf"), "chemin : {second}");
+        assert!(std::path::Path::new(&first).exists());
+    }
+
+    #[test]
+    fn write_pdf_report_falls_back_when_no_download_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let documents = tmp.path().join("Documents");
+        let app_data = tmp.path().join("AppData");
+
+        let path = write_pdf_report(None, Some(&documents), Some(&app_data), "rapport.pdf", &b64(b"%PDF-x"))
+            .unwrap();
+        assert!(path.starts_with(documents.to_str().unwrap()), "chemin : {path}");
+    }
+
+    #[test]
+    fn write_pdf_report_rejects_invalid_or_empty_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let downloads = tmp.path().join("Downloads");
+        assert!(write_pdf_report(Some(&downloads), None, None, "r.pdf", "!!! pas du base64 !!!").is_err());
+        assert!(write_pdf_report(Some(&downloads), None, None, "r.pdf", "").is_err());
+        assert!(write_pdf_report(None, None, None, "r.pdf", &b64(b"%PDF-x")).is_err());
+    }
 }
