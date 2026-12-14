@@ -13,13 +13,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 use crate::projector::fold;
 
 /// Une entrée de dossier analysée par la pré-analyse structurelle.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrescanEntry {
     /// Chemin relatif du dossier depuis la racine pré-analysée (`/` séparateurs,
     /// `""` pour la racine elle-même).
@@ -33,7 +33,7 @@ pub struct PrescanEntry {
 }
 
 /// Résultats complets de la pré-analyse structurelle d'un arbre de dossiers.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrescanResults {
     /// Tous les dossiers rencontrés (racine incluse, profondeur 0).
     pub entries: Vec<PrescanEntry>,

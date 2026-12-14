@@ -461,6 +461,16 @@ CREATE TABLE IF NOT EXISTS session_reports (
     projection_generated_at TEXT,
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+CREATE TABLE IF NOT EXISTS prescan_reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER REFERENCES sessions(id) ON DELETE CASCADE,
+    root_path TEXT NOT NULL,
+    results_json TEXT NOT NULL,
+    generated_at TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_prescan_reports_session ON prescan_reports(session_id, generated_at);
+CREATE INDEX IF NOT EXISTS idx_prescan_reports_latest ON prescan_reports(generated_at DESC, id DESC);
 CREATE TRIGGER IF NOT EXISTS update_sessions_updated_at
 AFTER UPDATE ON sessions
 BEGIN
@@ -578,6 +588,11 @@ fn delete_session_data(tx: &rusqlite::Transaction<'_>, session_id: i64) -> DbRes
     // est désactivé sur la connexion (le `ON DELETE CASCADE` reste un filet).
     let session_reports = tx.execute(
         "DELETE FROM session_reports WHERE session_id = ?1",
+        params![session_id],
+    )?;
+    // V1.2.7 — snapshots de pré-analyse de la session (filet si FK désactivée).
+    tx.execute(
+        "DELETE FROM prescan_reports WHERE session_id = ?1",
         params![session_id],
     )?;
     let scanned_files = tx.execute(
@@ -1200,6 +1215,62 @@ pub fn load_projection_summary(conn: &Connection, session_id: i64) -> DbResult<O
     }
 }
 
+/// V1.2.7 — Persistance de la pré-analyse structurelle (page « Historique »).
+///
+/// Avant la v1.2.7, les `PrescanResults` ne vivaient qu'en mémoire frontend :
+/// fermés à la réouverture du logiciel, perdus au redémarrage, alors que
+/// l'audit, le diagnostic et la projection survivaient (SQLite). La table
+/// `prescan_reports` stocke le snapshot JSON du dernier calcul pour une
+/// racine donnée, lié à la session de même `source_path` quand elle existe
+/// (sinon `session_id = NULL` : la pré-analyse reste indépendante). Le module
+/// `db` reste agnostique du type de rapport (JSON brut).
+pub fn save_prescan_report(
+    conn: &Connection,
+    session_id: Option<i64>,
+    root_path: &str,
+    json: &str,
+    generated_at_rfc3339: &str,
+) -> DbResult<i64> {
+    conn.execute(
+        "INSERT INTO prescan_reports (session_id, root_path, results_json, generated_at) VALUES (?1, ?2, ?3, ?4)",
+        params![session_id, root_path, json, generated_at_rfc3339],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Lit le JSON de la pré-analyse la plus récente (page d'accueil, sans session
+/// sélectionnée). `Ok(None)` si aucune pré-analyse n'a encore été calculée.
+pub fn load_latest_prescan_report(conn: &Connection) -> DbResult<Option<String>> {
+    let row = conn.query_row(
+        "SELECT results_json FROM prescan_reports ORDER BY generated_at DESC, id DESC LIMIT 1",
+        [],
+        |row| row.get::<_, Option<String>>(0),
+    );
+    match row {
+        Ok(v) => Ok(v.filter(|s| !s.trim().is_empty())),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Lit le JSON de la pré-analyse la plus récente liée à une session.
+/// `Ok(None)` si cette session n'a pas de pré-analyse persistée.
+pub fn load_prescan_report_for_session(
+    conn: &Connection,
+    session_id: i64,
+) -> DbResult<Option<String>> {
+    let row = conn.query_row(
+        "SELECT results_json FROM prescan_reports WHERE session_id = ?1 ORDER BY generated_at DESC, id DESC LIMIT 1",
+        params![session_id],
+        |row| row.get::<_, Option<String>>(0),
+    );
+    match row {
+        Ok(v) => Ok(v.filter(|s| !s.trim().is_empty())),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Toutes les lignes du plan de migration cible d'une session (triées par chemin).
 pub fn get_target_migration_rows(conn: &Connection, session_id: i64) -> DbResult<Vec<TargetMigrationRow>> {
     let has_session: i64 = conn.query_row("SELECT COUNT(*) FROM sessions WHERE id = ?1", params![session_id], |r| r.get(0))?;
@@ -1688,6 +1759,28 @@ mod tests {
         assert_eq!(load_projection_summary(&conn, id).unwrap().as_deref(), Some("{\"proj\":2}"));
         assert!(delete_session(&mut conn, id).unwrap());
         assert_eq!(count_for_session(&conn, "session_reports", id), 0);
+    }
+
+    #[test]
+    fn prescan_reports_roundtrip_et_cascade() {
+        let tmp = NamedTempFile::new().unwrap();
+        let mut conn = init_db(tmp.path().to_str().unwrap()).unwrap();
+        let id = create_session(&conn, "Prescan", r"C:\\src").unwrap();
+        // Sans pré-analyse persistée : None partout.
+        assert_eq!(load_latest_prescan_report(&conn).unwrap(), None);
+        assert_eq!(load_prescan_report_for_session(&conn, id).unwrap(), None);
+        save_prescan_report(&conn, None, r"C:\\src", "{\"prescan\":0}", "2026-01-01T00:00:00Z").unwrap();
+        save_prescan_report(&conn, Some(id), r"C:\\src", "{\"prescan\":1}", "2026-01-02T00:00:00Z").unwrap();
+        save_prescan_report(&conn, Some(id), r"C:\\src", "{\"prescan\":2}", "2026-01-03T00:00:00Z").unwrap();
+        // Dernière en date : pour la session et globalement.
+        assert_eq!(load_prescan_report_for_session(&conn, id).unwrap().as_deref(), Some("{\"prescan\":2}"));
+        assert_eq!(load_latest_prescan_report(&conn).unwrap().as_deref(), Some("{\"prescan\":2}"));
+        // Suppression de la session : ses snapshots disparaissent (cascade),
+        // le snapshot indépendant (session_id NULL) survit.
+        assert!(delete_session(&mut conn, id).unwrap());
+        assert_eq!(load_prescan_report_for_session(&conn, id).unwrap(), None);
+        assert_eq!(count_for_session(&conn, "prescan_reports", id), 0);
+        assert_eq!(load_latest_prescan_report(&conn).unwrap().as_deref(), Some("{\"prescan\":0}"));
     }
 
     #[test]

@@ -615,11 +615,77 @@ async fn prescan_folder_structure(
     let cancel = state.cancel_flag()?;
     cancel.store(false, Ordering::SeqCst);
     let root = std::path::PathBuf::from(&root_path);
-    tokio::task::spawn_blocking(move || {
+    let results = tokio::task::spawn_blocking(move || {
         crate::structure_prescan::prescan_folder_structure(&root, &cancel)
     })
     .await
-    .map_err(|e| format!("Tâche de pré-analyse terminée anormalement : {e}"))?
+    .map_err(|e| format!("Tâche de pré-analyse terminée anormalement : {e}"))??;
+    // V1.2.7 — persistance du snapshot (même patron que le diagnostic v1.2.4) :
+    // la pré-analyse de la page d'accueil survit à la réouverture du logiciel
+    // et suit la sélection d'historique (lien à la session de même racine si
+    // elle existe, sinon snapshot indépendant `session_id = NULL`).
+    // Un échec de persistance ne doit jamais masquer le résultat du calcul.
+    match serde_json::to_string(&results) {
+        Ok(json) => {
+            let conn = state.db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+            let session_id: Option<i64> = conn
+                .query_row(
+                    "SELECT id FROM sessions WHERE source_path = ?1 ORDER BY id DESC LIMIT 1",
+                    rusqlite::params![root_path],
+                    |row| row.get(0),
+                )
+                .ok();
+            if let Err(e) = db::save_prescan_report(
+                &conn,
+                session_id,
+                &root_path,
+                &json,
+                chrono::Utc::now().to_rfc3339().as_str(),
+            ) {
+                eprintln!("[NexusMigrate] Persistance pré-analyse échouée (racine {root_path}) : {e}");
+            }
+        }
+        Err(e) => {
+            eprintln!("[NexusMigrate] Sérialisation pré-analyse échouée (racine {root_path}) : {e}");
+        }
+    }
+    Ok(results)
+}
+
+/// V1.2.7 — relit la pré-analyse structurelle la plus récente (page d'accueil,
+/// sans session sélectionnée), sans recalcul. `Ok(None)` si aucune pré-analyse
+/// n'a encore été calculée. Même patron que `get_org_report` (v1.2.4).
+#[tauri::command]
+fn get_latest_prescan(
+    state: State<'_, AppState>,
+) -> Result<Option<crate::structure_prescan::PrescanResults>, String> {
+    let conn = state.db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+    let json = db::load_latest_prescan_report(&conn)
+        .map_err(|e| format!("Échec lecture pré-analyse : {e}"))?;
+    json.map(|j| {
+        serde_json::from_str(&j).map_err(|e| format!("Pré-analyse persistée corrompue : {e}"))
+    })
+    .transpose()
+}
+
+/// V1.2.7 — relit la pré-analyse la plus récente liée à une session (même
+/// patron que `get_org_report`). `Ok(None)` si cette session n'a pas de
+/// pré-analyse persistée (le frontend retombe alors sur la dernière globale).
+#[tauri::command]
+fn get_prescan_for_session(
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Result<Option<crate::structure_prescan::PrescanResults>, String> {
+    let id: i64 = session_id
+        .parse()
+        .map_err(|_| format!("session_id invalide : {session_id:?}"))?;
+    let conn = state.db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+    let json = db::load_prescan_report_for_session(&conn, id)
+        .map_err(|e| format!("Échec lecture pré-analyse (session {id}) : {e}"))?;
+    json.map(|j| {
+        serde_json::from_str(&j).map_err(|e| format!("Pré-analyse corrompue (session {id}) : {e}"))
+    })
+    .transpose()
 }
 
 /// Récupère les anomalies d'audit d'une session.
@@ -1227,7 +1293,10 @@ pub fn run() {
             export_target_migration_csv,
             // V1.2.4 — relecture des rapports persistés par session.
             get_org_report,
-            get_projection_summary
+            get_projection_summary,
+            // V1.2.7 — persistance de la pré-analyse structurelle (accueil).
+            get_latest_prescan,
+            get_prescan_for_session
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
