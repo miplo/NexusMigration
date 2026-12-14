@@ -7,8 +7,12 @@ import HelpTooltip from "./components/HelpTooltip";
 import type {
   ApplyRemediationReport,
   AuditIssue,
+  ClassificationRule,
   OrgAnalysisProgressPayload,
   OrgDiagnosticReport,
+  PrescanEntry,
+  PrescanResults,
+  ProjectionSummary,
   RecoveryInfo,
   RemediationMode,
   ScannedFile,
@@ -275,7 +279,28 @@ function App() {
   const [orgProgress, setOrgProgress] = useState<OrgAnalysisProgressPayload | null>(null);
   const [orgExportPath, setOrgExportPath] = useState("");
   const [orgExportSuccess, setOrgExportSuccess] = useState<string | null>(null);
-  const [activeView, setActiveView] = useState<"audit" | "org">("audit");
+  const [activeView, setActiveView] = useState<"audit" | "org" | "projection">("audit");
+  // V1.2.2 — verrou d'opération unique côté UI : polling `is_any_task_running`
+  // (backend RAII) et désactivation des boutons de lancement tant qu'une
+  // opération lourde tourne (scan SMB, pré-analyse, ROT, projection, remédiation).
+  const [isAnyTaskRunning, setIsAnyTaskRunning] = useState(false);
+  // V1.2.2 — pré-analyse structurelle des dossiers uniquement (pas de session DB).
+  const [prescanResults, setPrescanResults] = useState<PrescanResults | null>(null);
+  const [prescanLoading, setPrescanLoading] = useState(false);
+  const [prescanDone, setPrescanDone] = useState<string | null>(null);
+  // V1.2.1 — chevron de glissement : replier le bandeau figé vers le haut
+  // pour dégager l'espace vertical (glisser = basculer, voir handleStickyDrag).
+  const [headerCollapsed, setHeaderCollapsed] = useState(false);
+  const stickyDragStartY = useRef<number | null>(null);
+  const stickyClickHandled = useRef(false);
+  // V1.2.1 — projection cible SharePoint (matrice de classification par pôles).
+  const [projection, setProjection] = useState<ProjectionSummary | null>(null);
+  const [projectionLoading, setProjectionLoading] = useState(false);
+  const [projectionExportPath, setProjectionExportPath] = useState("");
+  const [projectionExportSuccess, setProjectionExportSuccess] = useState<string | null>(null);
+  const [rules, setRules] = useState<ClassificationRule[]>([]);
+  const [rulesOpen, setRulesOpen] = useState(false);
+  const [rulesLoading, setRulesLoading] = useState(false);
   const [recoveryInfo, setRecoveryInfo] = useState<RecoveryInfo | null>(null);
   const [recoveryDismissed, setRecoveryDismissed] = useState(false);
   const [releaseNotesOpen, setReleaseNotesOpen] = useState(false);
@@ -388,6 +413,27 @@ function App() {
       unlisten?.();
     };
   }, [loadSessions]);
+  // V1.2.2 — polling du verrou d'opération unique backend
+  // (`is_any_task_running`, lecture seule) : désactive les lancements
+  // concurrents (scan, pré-analyse, diagnostic, projection, remédiation).
+  useEffect(() => {
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const running = await invoke<boolean>("is_any_task_running");
+        if (!cancelled) setIsAnyTaskRunning(running);
+      } catch {
+        /* backend indisponible : les états locaux (isScanning/isApplying…) prennent le relais */
+      }
+    };
+    void poll();
+    const timer = window.setInterval(() => void poll(), 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, []);
+
   // Réinitialisation à la page 1 dès qu'on change de session.
   useEffect(() => {
     setIssuesPage(1);
@@ -434,11 +480,41 @@ function App() {
     }
   }
 
+  /** V1.2.2 — arrêt immédiat de l'opération en cours via le drapeau
+   * partagé backend (`cancel_active_scan` : scan SMB ou pré-analyse). */
   async function handleCancelScan() {
     try {
-      await invoke("cancel_scan");
+      await invoke("cancel_active_scan");
     } catch (e) {
       setError(toErrorMessage(e));
+    }
+  }
+
+  /** V1.2.2 — pré-analyse structurelle : dossiers uniquement, sans session DB.
+   * Retour direct des `PrescanResults` (aucun événement de progression). */
+  async function handlePrescan() {
+    const path = sourcePath.trim();
+    if (!path) {
+      setFormError(t("prescan.rootRequired"));
+      return;
+    }
+    if (isAnyTaskRunning || prescanLoading) {
+      setFormError(t("prescan.locked"));
+      return;
+    }
+    setFormError(null);
+    setError(null);
+    setPrescanDone(null);
+    setPrescanResults(null);
+    setPrescanLoading(true);
+    try {
+      const data = await invoke<PrescanResults>("prescan_folder_structure", { rootPath: path });
+      setPrescanResults(data);
+      setPrescanDone(t("prescan.done", { count: data.total_dirs.toLocaleString() }));
+    } catch (e) {
+      setError(toErrorMessage(e));
+    } finally {
+      setPrescanLoading(false);
     }
   }
 
@@ -503,6 +579,116 @@ function App() {
     } catch (e) {
       setError(toErrorMessage(e));
     }
+  }
+
+  /** V1.2.1 — charge la matrice de classification éditée par l'utilisateur. */
+  const loadRules = useCallback(async () => {
+    setRulesLoading(true);
+    try {
+      const data = await invoke<ClassificationRule[]>("list_classification_rules");
+      setRules(data);
+    } catch (e) {
+      setError(toErrorMessage(e));
+    } finally {
+      setRulesLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (rulesOpen) void loadRules();
+  }, [rulesOpen, loadRules]);
+
+  /** V1.2.1 — calcule la projection cible SharePoint de la session courante. */
+  async function handleRunProjection() {
+    if (selectedSessionId === null) return;
+    setProjectionLoading(true);
+    setProjectionExportSuccess(null);
+    setError(null);
+    try {
+      const data = await invoke<ProjectionSummary>("run_target_projection", {
+        sessionId: String(selectedSessionId),
+      });
+      setProjection(data);
+    } catch (e) {
+      setError(toErrorMessage(e));
+    } finally {
+      setProjectionLoading(false);
+    }
+  }
+
+  /** V1.2.1 — export CSV du plan de migration cible (backend). */
+  async function handleExportProjectionCsv() {
+    if (selectedSessionId === null) return;
+    const path = projectionExportPath.trim();
+    if (!path) {
+      setFormError(t("projection.exportPathRequired"));
+      return;
+    }
+    setProjectionExportSuccess(null);
+    setError(null);
+    try {
+      const count = await invoke<number>("export_target_migration_csv", {
+        sessionId: String(selectedSessionId),
+        outputPath: path,
+      });
+      setProjectionExportSuccess(t("projection.exportDone", { count, path }));
+    } catch (e) {
+      setError(toErrorMessage(e));
+    }
+  }
+
+  /** V1.2.1 — sauvegarde une règle de la matrice (id <= 0 = création). */
+  async function handleSaveRule(rule: ClassificationRule) {
+    setError(null);
+    try {
+      await invoke<number>("save_classification_rule", { rule });
+      await loadRules();
+    } catch (e) {
+      setError(toErrorMessage(e));
+    }
+  }
+
+  /** V1.2.1 — supprime une règle de la matrice. */
+  async function handleDeleteRule(ruleId: number) {
+    setError(null);
+    try {
+      await invoke<boolean>("delete_classification_rule", { ruleId });
+      await loadRules();
+    } catch (e) {
+      setError(toErrorMessage(e));
+    }
+  }
+
+  /** V1.2.1 — glissement du chevron : pointerdown mémorise Y, pointerup bascule
+   * le bandeau figé si le déplacement vertical dépasse le seuil (sinon clic). */
+  function handleStickyDragStart(e: React.PointerEvent<HTMLButtonElement>) {
+    stickyDragStartY.current = e.clientY;
+    e.currentTarget.setPointerCapture(e.pointerId);
+  }
+
+  function handleStickyDragEnd(e: React.PointerEvent<HTMLButtonElement>) {
+    const startY = stickyDragStartY.current;
+    stickyDragStartY.current = null;
+    if (startY === null) return;
+    // Le pointerup consomme ce geste : on empêche le déclenchement du `click`
+    // natif qui suivrait (double bascule). Le basculement a lieu ici-même :
+    // glisser vers le haut replie, vers le bas déplie, tap/clic bascule.
+    stickyClickHandled.current = true;
+    const delta = e.clientY - startY;
+    if (Math.abs(delta) > 24) {
+      setHeaderCollapsed(delta < 0);
+    } else {
+      setHeaderCollapsed((prev) => !prev);
+    }
+  }
+
+  function handleStickyClick(e: React.MouseEvent<HTMLButtonElement>) {
+    if (stickyClickHandled.current) {
+      stickyClickHandled.current = false;
+      e.preventDefault();
+      return;
+    }
+    setHeaderCollapsed((prev) => !prev);
   }
 
   async function handleAnalyzeOrganization() {
@@ -621,6 +807,14 @@ function App() {
   const currentLang = i18n.language?.startsWith("en") ? "en" : "fr";
   const showRecoveryBanner = recoveryInfo !== null && !recoveryDismissed && recoveryInfo.recovered_count > 0;
 
+  // V1.2.2 — session active (scan/audit/migration) ou session sélectionnée
+  // pendant une opération lourde : corbeille désactivée (protection historique).
+  const isSessionActive = (session: Session) =>
+    session.status === "scanning" ||
+    session.status === "auditing" ||
+    session.status === "migrating" ||
+    (isAnyTaskRunning && session.id === selectedSessionId);
+
   return (
     <main className="min-h-screen bg-neutral-50 text-neutral-900">
       {/* En-tête figé (v1.2.0 « Figer les volets ») : barre d'application
@@ -629,6 +823,8 @@ function App() {
           tout le contenu situé en dessous défile proprement en dessous. */}
       <div className="sticky top-0 z-30 border-b border-neutral-200 bg-white/95 backdrop-blur">
         <div className="w-full space-y-4 px-6 py-4">
+          {/* V1.2.2 — titre, sélecteur FR/EN et bouton « ? » restent TOUJOURS
+              visibles, même quand le bandeau est replié via le chevron. */}
           <header className="flex flex-wrap items-start justify-between gap-3">
             <div>
               <h1 className="text-2xl font-semibold">{t("app.title")}</h1>
@@ -642,9 +838,12 @@ function App() {
               <button type="button" onClick={() => void handleOpenReleaseNotes()} title={t("releaseNotes.button")} aria-label={t("releaseNotes.button")} className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-neutral-300 bg-white text-sm font-bold text-neutral-700 hover:border-neutral-500 hover:text-neutral-900">?</button>
             </div>
           </header>
+          {headerCollapsed ? null : (
+          <>
           <nav className="flex gap-2" aria-label={t("tabs.audit")}>
             <button type="button" onClick={() => setActiveView("audit")} aria-pressed={activeView === "audit"} className={`rounded-lg px-3 py-1.5 text-sm font-medium ${activeView === "audit" ? "bg-neutral-900 text-white" : "border border-neutral-300 hover:bg-neutral-100"}`}>{t("tabs.audit")}</button>
             <button type="button" onClick={() => setActiveView("org")} aria-pressed={activeView === "org"} className={`rounded-lg px-3 py-1.5 text-sm font-medium ${activeView === "org" ? "bg-neutral-900 text-white" : "border border-neutral-300 hover:bg-neutral-100"}`}>{t("tabs.org")}</button>
+            <button type="button" onClick={() => setActiveView("projection")} aria-pressed={activeView === "projection"} className={`rounded-lg px-3 py-1.5 text-sm font-medium ${activeView === "projection" ? "bg-neutral-900 text-white" : "border border-neutral-300 hover:bg-neutral-100"}`}>{t("tabs.projection")}</button>
           </nav>
         {showRecoveryBanner ? (
           <p className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-900" role="status">
@@ -669,23 +868,23 @@ function App() {
                 value={sourcePath}
                 onChange={(e) => setSourcePath(e.currentTarget.value)}
                 placeholder={t("scan.sourcePlaceholder")}
-                disabled={isScanning}
+                disabled={isScanning || prescanLoading || isAnyTaskRunning}
                 className="min-w-64 flex-1 rounded-lg border border-neutral-300 px-3 py-2 text-sm outline-none focus:border-neutral-500 disabled:bg-neutral-100"
               />
               <button
                 type="submit"
-                disabled={isScanning}
+                disabled={isScanning || prescanLoading || isAnyTaskRunning}
                 className="rounded-lg bg-neutral-900 px-4 py-2 text-sm font-medium text-white hover:bg-neutral-700 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {t("scan.start")}
               </button>
               <button
                 type="button"
-                onClick={() => void handleCancelScan()}
-                disabled={!isScanning}
+                onClick={() => void handlePrescan()}
+                disabled={isAnyTaskRunning || prescanLoading}
                 className="rounded-lg border border-neutral-300 px-4 py-2 text-sm font-medium hover:bg-neutral-100 disabled:cursor-not-allowed disabled:opacity-50"
               >
-                {t("scan.cancel")}
+                {prescanLoading ? t("prescan.running") : t("prescan.button")}
               </button>
             </div>
           </form>
@@ -728,8 +927,45 @@ function App() {
               {t("progress.currentPath")} : {progress.current_path}
             </p>
           ) : null}
+          {(isScanning || prescanLoading) ? (
+            <button
+              type="button"
+              onClick={() => void handleCancelScan()}
+              className="mt-3 rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-700"
+            >
+              {t("scan.stop")}
+            </button>
+          ) : null}
         </section>
+          </>
+          )}
         </div>
+        {/* V1.2.1 — chevron entouré d'un rond sur la bordure basse des lignes
+            figées : glisser vers le haut replie le bandeau (vue dégagée),
+            glisser vers le bas le déplie ; un simple clic bascule aussi. */}
+        <button
+          type="button"
+          aria-expanded={!headerCollapsed}
+          aria-label={headerCollapsed ? t("stickyHeader.expand") : t("stickyHeader.collapse")}
+          title={headerCollapsed ? t("stickyHeader.expand") : t("stickyHeader.collapse")}
+          onPointerDown={handleStickyDragStart}
+          onPointerUp={handleStickyDragEnd}
+          onClick={handleStickyClick}
+          className="absolute -bottom-4 left-1/2 z-40 flex h-8 w-8 -translate-x-1/2 cursor-grab touch-none items-center justify-center rounded-full border border-neutral-300 bg-white text-neutral-700 shadow-md hover:border-neutral-500 hover:text-neutral-900 active:cursor-grabbing"
+        >
+          <svg
+            viewBox="0 0 24 24"
+            className={`h-4 w-4 transition-transform duration-200 ${headerCollapsed ? "" : "rotate-180"}`}
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M6 9l6 6 6-6" />
+          </svg>
+        </button>
       </div>
       {/* Contenu défilant situé sous le bandeau figé : Historique, page
           Audit & Remédiation ou page Diagnostic selon l'onglet actif. */}
@@ -782,13 +1018,14 @@ function App() {
                       <td className="px-2 py-2">
                         <button
                           type="button"
-                          title={t("sessionsActions.delete")}
-                          aria-label={t("sessionsActions.delete")}
+                          disabled={isSessionActive(session)}
+                          title={isSessionActive(session) ? t("sessionsActions.deleteActive") : t("sessionsActions.delete")}
+                          aria-label={isSessionActive(session) ? t("sessionsActions.deleteActive") : t("sessionsActions.delete")}
                           onClick={(e) => {
                             e.stopPropagation();
                             setSessionToDelete(session);
                           }}
-                          className="inline-flex items-center gap-1 rounded-lg border border-red-300 bg-red-50 px-2 py-1 text-xs font-medium text-red-700 hover:bg-red-100"
+                          className="inline-flex items-center gap-1 rounded-lg border border-red-300 bg-red-50 px-2 py-1 text-xs font-medium text-red-700 hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-40"
                         >
                           <svg viewBox="0 0 24 24" className="h-3.5 w-3.5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                             <path d="M3 6h18" />
@@ -807,6 +1044,7 @@ function App() {
             </div>
           )}
         </section>
+        <PrescanPanel t={t} results={prescanResults} loading={prescanLoading} doneMessage={prescanDone} />
         {activeView === "audit" ? (
         <>
         <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
@@ -816,7 +1054,7 @@ function App() {
               <button
                 type="button"
                 onClick={() => void handlePreviewRemediation()}
-                disabled={selectedSessionId === null || loadingIssues}
+                disabled={selectedSessionId === null || loadingIssues || isAnyTaskRunning}
                 className="rounded-lg bg-neutral-900 px-4 py-1.5 text-sm font-medium text-white hover:bg-neutral-700 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {t("audit.previewRemediation")}
@@ -827,7 +1065,7 @@ function App() {
                   setExportSuccess(null);
                   void handleExportCsv();
                 }}
-                disabled={selectedSessionId === null || isApplying}
+                disabled={selectedSessionId === null || isApplying || isAnyTaskRunning}
                 className="rounded-lg border border-neutral-300 bg-white px-4 py-1.5 text-sm font-medium hover:bg-neutral-100 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {t("audit.exportCsv")}
@@ -835,7 +1073,7 @@ function App() {
               <button
                 type="button"
                 onClick={() => setConfirmApplyOpen(true)}
-                disabled={selectedSessionId === null || isApplying}
+                disabled={selectedSessionId === null || isApplying || isAnyTaskRunning}
                 className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-1.5 text-sm font-medium text-amber-900 hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {t("audit.applyRemediation")}
@@ -1040,7 +1278,29 @@ function App() {
 
       {activeView === "org" ? (
         <div className="w-full px-6 pb-6">
-          <OrgDiagnosticPanel t={t} selectedSessionId={selectedSessionId} orgReport={orgReport} orgLoading={orgLoading} orgProgress={orgProgress} orgExportPath={orgExportPath} setOrgExportPath={setOrgExportPath} orgExportSuccess={orgExportSuccess} onAnalyze={() => void handleAnalyzeOrganization()} onExport={handleExportOrg} />
+          <OrgDiagnosticPanel t={t} selectedSessionId={selectedSessionId} orgReport={orgReport} orgLoading={orgLoading} orgProgress={orgProgress} orgExportPath={orgExportPath} setOrgExportPath={setOrgExportPath} orgExportSuccess={orgExportSuccess} onAnalyze={() => void handleAnalyzeOrganization()} onExport={handleExportOrg} disabled={isAnyTaskRunning || prescanLoading} />
+        </div>
+      ) : null}
+      {activeView === "projection" ? (
+        <div className="w-full px-6 pb-6">
+          <TargetProjectionPanel
+            t={t}
+            selectedSessionId={selectedSessionId}
+            projection={projection}
+            projectionLoading={projectionLoading}
+            onRun={() => void handleRunProjection()}
+            rules={rules}
+            rulesOpen={rulesOpen}
+            setRulesOpen={setRulesOpen}
+            rulesLoading={rulesLoading}
+            onSaveRule={(rule) => void handleSaveRule(rule)}
+            onDeleteRule={(id) => void handleDeleteRule(id)}
+            projectionExportPath={projectionExportPath}
+            setProjectionExportPath={setProjectionExportPath}
+            projectionExportSuccess={projectionExportSuccess}
+            onExport={() => void handleExportProjectionCsv()}
+            disabled={isAnyTaskRunning || prescanLoading}
+          />
         </div>
       ) : null}
       {confirmApplyOpen ? (
@@ -1180,15 +1440,17 @@ interface OrgDiagnosticPanelProps {
   orgExportSuccess: string | null;
   onAnalyze: () => void;
   onExport: () => void;
+  /** V1.2.2 — verrou d'opération unique : désactive le lancement du diagnostic. */
+  disabled?: boolean;
 }
 
-function OrgDiagnosticPanel({ t, selectedSessionId, orgReport, orgLoading, orgProgress, orgExportPath, setOrgExportPath, orgExportSuccess, onAnalyze, onExport }: OrgDiagnosticPanelProps) {
+function OrgDiagnosticPanel({ t, selectedSessionId, orgReport, orgLoading, orgProgress, orgExportPath, setOrgExportPath, orgExportSuccess, onAnalyze, onExport, disabled }: OrgDiagnosticPanelProps) {
   if (selectedSessionId === null) return <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm"><h2 className="text-base font-semibold">{t("org.title")}</h2><p className="mt-3 text-sm text-neutral-500">{t("org.selectSession")}</p></section>;
   return (
     <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div><h2 className="text-base font-semibold">{t("org.title")}</h2><p className="mt-1 text-sm text-neutral-500">{t("org.subtitle")}</p></div>
-        <button type="button" onClick={onAnalyze} disabled={orgLoading} className="rounded-lg bg-neutral-900 px-4 py-1.5 text-sm font-medium text-white hover:bg-neutral-700 disabled:opacity-50">{t("org.analyze")}</button>
+        <button type="button" onClick={onAnalyze} disabled={orgLoading || disabled} className="rounded-lg bg-neutral-900 px-4 py-1.5 text-sm font-medium text-white hover:bg-neutral-700 disabled:opacity-50">{t("org.analyze")}</button>
       </div>
       {orgLoading ? (
         <div className="mt-4 rounded-lg border border-neutral-200 bg-neutral-50 p-4" role="status" aria-live="polite">
@@ -1262,6 +1524,158 @@ function OrgDiagnosticPanel({ t, selectedSessionId, orgReport, orgLoading, orgPr
 }
 
 export default App;
+
+/** V1.2.2 — panneau de synthèse de la pré-analyse structurelle (dossiers uniquement). */
+interface PrescanPanelProps {
+  t: TFunction;
+  results: PrescanResults | null;
+  loading: boolean;
+  doneMessage: string | null;
+}
+
+const PRESCAN_PREVIEW_LIMIT = 10;
+
+function PrescanPanel({ t, results, loading, doneMessage }: PrescanPanelProps) {
+  const pathLabel = (relPath: string) => (relPath === "" ? t("prescan.root") : relPath);
+  const entryRow = (entry: PrescanEntry) => (
+    <tr key={entry.rel_path || entry.modified_at || ""} className="border-b border-neutral-100 align-top">
+      <td className="break-words px-2 py-2" title={entry.rel_path}>{truncateMiddle(pathLabel(entry.rel_path))}</td>
+      <td className="px-2 py-2">{entry.depth}</td>
+      <td className="px-2 py-2">{entry.direct_dir_count}</td>
+      <td className="break-words px-2 py-2">{entry.modified_at ? formatDate(entry.modified_at) : t("audit.none")}</td>
+    </tr>
+  );
+  const entriesTable = (rows: PrescanEntry[], emptyKey: string) =>
+    rows.length === 0 ? (
+      <p className="mt-2 text-sm text-neutral-500">{t(emptyKey)}</p>
+    ) : (
+      <div className="mt-2 overflow-x-auto">
+        <table className="w-full text-left text-sm">
+          <thead>
+            <tr className="border-b border-neutral-200 text-neutral-500">
+              <th className="px-2 py-2 font-medium">{t("prescan.relPath")}</th>
+              <th className="px-2 py-2 font-medium">{t("prescan.depth")}</th>
+              <th className="px-2 py-2 font-medium">{t("prescan.directDirs")}</th>
+              <th className="px-2 py-2 font-medium">{t("prescan.modified")}</th>
+            </tr>
+          </thead>
+          <tbody>{rows.slice(0, PRESCAN_PREVIEW_LIMIT).map(entryRow)}</tbody>
+        </table>
+        {rows.length > PRESCAN_PREVIEW_LIMIT ? (
+          <p className="mt-1 text-xs text-neutral-500">{t("prescan.andMore", { count: (rows.length - PRESCAN_PREVIEW_LIMIT).toLocaleString() })}</p>
+        ) : null}
+      </div>
+    );
+  return (
+    <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
+      <h2 className="text-base font-semibold">{t("prescan.title")}</h2>
+      <p className="mt-1 text-sm text-neutral-500">{t("prescan.subtitle")}</p>
+      {loading ? (
+        <p className="mt-3 flex items-center gap-3 text-sm text-neutral-600" role="status" aria-live="polite">
+          <span className="inline-block h-5 w-5 animate-spin rounded-full border-2 border-neutral-300 border-t-neutral-900" aria-hidden="true" />
+          {t("prescan.running")}
+        </p>
+      ) : !results ? null : (
+        <>
+          <div className="mt-4 grid gap-3 md:grid-cols-3 lg:grid-cols-6">
+            <div className="rounded-lg border border-neutral-200 bg-neutral-50 p-3">
+              <p className="text-xs text-neutral-500">{t("prescan.totalDirs")}</p>
+              <p className="mt-1 text-lg font-semibold">{results.total_dirs.toLocaleString()}</p>
+            </div>
+            <div className="rounded-lg border border-red-200 bg-red-50 p-3">
+              <p className="text-xs text-red-700">{t("prescan.dormant")}</p>
+              <p className="mt-1 text-lg font-semibold text-red-700">{results.dormant_folders.length.toLocaleString()}</p>
+            </div>
+            <div className="rounded-lg border border-amber-200 bg-amber-50 p-3">
+              <p className="text-xs text-neutral-600">{t("prescan.old")}</p>
+              <p className="mt-1 text-lg font-semibold">{results.old_folders.length.toLocaleString()}</p>
+            </div>
+            <div className="rounded-lg border border-orange-200 bg-orange-50 p-3">
+              <p className="text-xs text-neutral-600">{t("prescan.deep")}</p>
+              <p className="mt-1 text-lg font-semibold">{results.deep_trees.length.toLocaleString()}</p>
+            </div>
+            <div className="rounded-lg border border-violet-200 bg-violet-50 p-3">
+              <p className="text-xs text-neutral-600">{t("prescan.catchall")}</p>
+              <p className="mt-1 text-lg font-semibold">{results.fourre_tout_folders.length.toLocaleString()}</p>
+            </div>
+            <div className="rounded-lg border border-neutral-200 bg-neutral-50 p-3">
+              <p className="text-xs text-neutral-500">{t("prescan.duplicates")}</p>
+              <p className="mt-1 text-lg font-semibold">{results.potential_duplicates.length.toLocaleString()}</p>
+              <p className="text-xs text-neutral-500">{t("prescan.duplicateGroups", { count: results.potential_duplicates.length })}</p>
+            </div>
+          </div>
+          <h3 className="mt-6 text-sm font-semibold">{t("prescan.dormant")}</h3>
+          {entriesTable(results.dormant_folders, "prescan.noDormant")}
+          <h3 className="mt-6 text-sm font-semibold">{t("prescan.old")}</h3>
+          {entriesTable(results.old_folders, "prescan.noOld")}
+          <h3 className="mt-6 text-sm font-semibold">{t("prescan.deep")}</h3>
+          {entriesTable(results.deep_trees, "prescan.noDeep")}
+          <h3 className="mt-6 text-sm font-semibold">{t("prescan.catchall")}</h3>
+          {results.fourre_tout_folders.length === 0 ? (
+            <p className="mt-2 text-sm text-neutral-500">{t("prescan.noCatchall")}</p>
+          ) : (
+            <div className="mt-2 overflow-x-auto">
+              <table className="w-full text-left text-sm">
+                <thead>
+                  <tr className="border-b border-neutral-200 text-neutral-500">
+                    <th className="px-2 py-2 font-medium">{t("prescan.relPath")}</th>
+                    <th className="px-2 py-2 font-medium">{t("prescan.category")}</th>
+                    <th className="px-2 py-2 font-medium">{t("prescan.depth")}</th>
+                    <th className="px-2 py-2 font-medium">{t("prescan.directDirs")}</th>
+                    <th className="px-2 py-2 font-medium">{t("prescan.modified")}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {results.fourre_tout_folders.slice(0, PRESCAN_PREVIEW_LIMIT).map(([entry, category]) => (
+                    <tr key={entry.rel_path} className="border-b border-neutral-100 align-top">
+                      <td className="break-words px-2 py-2" title={entry.rel_path}>{truncateMiddle(pathLabel(entry.rel_path))}</td>
+                      <td className="px-2 py-2"><span className="whitespace-nowrap rounded-full bg-violet-100 px-2 py-0.5 text-xs font-medium text-violet-800">{category}</span></td>
+                      <td className="px-2 py-2">{entry.depth}</td>
+                      <td className="px-2 py-2">{entry.direct_dir_count}</td>
+                      <td className="break-words px-2 py-2">{entry.modified_at ? formatDate(entry.modified_at) : t("audit.none")}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {results.fourre_tout_folders.length > PRESCAN_PREVIEW_LIMIT ? (
+                <p className="mt-1 text-xs text-neutral-500">{t("prescan.andMore", { count: (results.fourre_tout_folders.length - PRESCAN_PREVIEW_LIMIT).toLocaleString() })}</p>
+              ) : null}
+            </div>
+          )}
+          <h3 className="mt-6 text-sm font-semibold">{t("prescan.duplicates")}</h3>
+          {results.potential_duplicates.length === 0 ? (
+            <p className="mt-2 text-sm text-neutral-500">{t("prescan.noDuplicates")}</p>
+          ) : (
+            <div className="mt-2 overflow-x-auto">
+              <table className="w-full text-left text-sm">
+                <thead>
+                  <tr className="border-b border-neutral-200 text-neutral-500">
+                    <th className="px-2 py-2 font-medium">{t("prescan.name")}</th>
+                    <th className="px-2 py-2 font-medium">{t("prescan.paths")}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {results.potential_duplicates.slice(0, PRESCAN_PREVIEW_LIMIT).map(([name, paths]) => (
+                    <tr key={name} className="border-b border-neutral-100 align-top">
+                      <td className="break-words px-2 py-2 font-medium">{name}</td>
+                      <td className="break-words px-2 py-2 text-neutral-600" title={paths.join("\n")}>{paths.map(pathLabel).join(" · ")}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {results.potential_duplicates.length > PRESCAN_PREVIEW_LIMIT ? (
+                <p className="mt-1 text-xs text-neutral-500">{t("prescan.andMore", { count: (results.potential_duplicates.length - PRESCAN_PREVIEW_LIMIT).toLocaleString() })}</p>
+              ) : null}
+            </div>
+          )}
+          {doneMessage ? (
+            <p className="mt-4 rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-700">{doneMessage}</p>
+          ) : null}
+        </>
+      )}
+    </section>
+  );
+}
 
 
 interface OrgChartSegment {
@@ -1358,5 +1772,257 @@ function OrgVolumeCharts({ t, orgReport }: { t: TFunction; orgReport: OrgDiagnos
         )}
       </div>
     </div>
+  );
+}
+
+/** V1.2.1 — panneau « Architecture cible SharePoint (Projection par pôles) ». */
+interface TargetProjectionPanelProps {
+  t: TFunction;
+  selectedSessionId: number | null;
+  projection: ProjectionSummary | null;
+  projectionLoading: boolean;
+  onRun: () => void;
+  rules: ClassificationRule[];
+  rulesOpen: boolean;
+  setRulesOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  rulesLoading: boolean;
+  onSaveRule: (rule: ClassificationRule) => void;
+  onDeleteRule: (id: number) => void;
+  projectionExportPath: string;
+  setProjectionExportPath: React.Dispatch<React.SetStateAction<string>>;
+  projectionExportSuccess: string | null;
+  onExport: () => void;
+  /** V1.2.2 — verrou d'opération unique : désactive le lancement de la projection. */
+  disabled?: boolean;
+}
+
+const PROJECTION_SITES = [
+  "SITE-RH", "SITE-COMPTA", "SITE-SERVICES-PERSONNE", "SITE-POLE-TECHNIQUE",
+  "SITE-COMMUNICATION", "SITE-ENFANCE-JEUNESSE-CULTURE",
+  "SITE-PLANIFICATION-TRANSITION", "SITE-TOURISME", "SITE-URBANISME", "SITE-DIRECTION",
+] as const;
+
+function TargetProjectionPanel(props: TargetProjectionPanelProps) {
+  const { t, selectedSessionId, projection } = props;
+  const maxBytes = projection ? Math.max(1, ...projection.sites.map((s) => s.total_bytes)) : 1;
+  const blankRule: ClassificationRule = {
+    id: 0, name: "", priority: 100, keywords: "", required_sensitivity: null,
+    target_site: "", target_library: "Documents", target_subfolder: null, enabled: true,
+  };
+  const [drafts, setDrafts] = useState<Record<number, ClassificationRule>>({});
+  const [newRule, setNewRule] = useState<ClassificationRule>(blankRule);
+
+  function draftOf(rule: ClassificationRule): ClassificationRule {
+    return drafts[rule.id] ?? { ...rule };
+  }
+  function patchDraft(rule: ClassificationRule, patch: Partial<ClassificationRule>) {
+    setDrafts((prev) => ({ ...prev, [rule.id]: { ...(prev[rule.id] ?? rule), ...patch } }));
+  }
+  function patchNew(patch: Partial<ClassificationRule>) {
+    setNewRule((prev) => ({ ...prev, ...patch }));
+  }
+
+  if (selectedSessionId === null) {
+    return (
+      <section className="mt-4 rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
+        <h2 className="text-base font-semibold">{t("projection.title")}</h2>
+        <p className="mt-3 text-sm text-neutral-500">{t("projection.selectSession")}</p>
+      </section>
+    );
+  }
+
+  return (
+    <section className="mt-4 rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 className="text-base font-semibold">{t("projection.title")}</h2>
+          <p className="mt-1 max-w-3xl text-sm text-neutral-500">{t("projection.subtitle")}</p>
+        </div>
+        <button
+          type="button"
+          onClick={props.onRun}
+          disabled={props.projectionLoading || props.disabled}
+          className="rounded-lg bg-neutral-900 px-4 py-2 text-sm font-medium text-white hover:bg-neutral-700 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          {props.projectionLoading ? t("projection.running") : t("projection.run")}
+        </button>
+      </div>
+
+      <button
+        type="button"
+        onClick={() => props.setRulesOpen((prev) => !prev)}
+        aria-expanded={props.rulesOpen}
+        className="mt-3 text-sm font-medium text-neutral-700 underline-offset-2 hover:underline"
+      >
+        {props.rulesOpen ? "▾" : "▸"} {t("projection.configureToggle")}
+      </button>
+
+
+      {props.rulesOpen ? (
+        <div className="mt-3 rounded-lg border border-neutral-200 bg-neutral-50 p-3">
+          <p className="text-xs text-neutral-500">{t("projection.configureHint")}</p>
+          {props.rulesLoading ? (
+            <p className="mt-2 text-sm text-neutral-500">{t("common.loading")}</p>
+          ) : (
+            <div className="mt-3 space-y-3">
+              {props.rules.map((rule) => {
+                const draft = draftOf(rule);
+                return (
+                  <div key={rule.id} className="grid gap-2 rounded-lg border border-neutral-200 bg-white p-3 md:grid-cols-6">
+                    <input aria-label={t("projection.ruleName")} value={draft.name} onChange={(e) => patchDraft(rule, { name: e.currentTarget.value })} className="rounded-lg border border-neutral-300 px-2 py-1.5 text-sm outline-none focus:border-neutral-500" />
+                    <input aria-label={t("projection.rulePriority")} type="number" value={draft.priority} onChange={(e) => patchDraft(rule, { priority: Number(e.currentTarget.value) })} className="rounded-lg border border-neutral-300 px-2 py-1.5 text-sm outline-none focus:border-neutral-500" />
+                    <input aria-label={t("projection.ruleKeywords")} value={draft.keywords} onChange={(e) => patchDraft(rule, { keywords: e.currentTarget.value })} className="rounded-lg border border-neutral-300 px-2 py-1.5 text-sm outline-none focus:border-neutral-500 md:col-span-2" />
+                    <select aria-label={t("projection.ruleTargetSite")} value={draft.target_site} onChange={(e) => patchDraft(rule, { target_site: e.currentTarget.value })} className="rounded-lg border border-neutral-300 px-2 py-1.5 text-sm outline-none focus:border-neutral-500">
+                      {PROJECTION_SITES.map((site) => (
+                        <option key={site} value={site}>{site}</option>
+                      ))}
+                    </select>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input aria-label={t("projection.ruleTargetSubfolder")} placeholder="{sub_pole}" value={draft.target_subfolder ?? ""} onChange={(e) => patchDraft(rule, { target_subfolder: e.currentTarget.value || null })} className="min-w-0 flex-1 rounded-lg border border-neutral-300 px-2 py-1.5 text-sm outline-none focus:border-neutral-500" />
+                      <label className="flex items-center gap-1 text-xs text-neutral-600">
+                        <input type="checkbox" checked={draft.enabled} onChange={(e) => patchDraft(rule, { enabled: e.currentTarget.checked })} />
+                        {t("projection.ruleEnabled")}
+                      </label>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 md:col-span-6">
+                      <select aria-label={t("projection.ruleRequiredSensitivity")} value={draft.required_sensitivity ?? ""} onChange={(e) => patchDraft(rule, { required_sensitivity: e.currentTarget.value || null })} className="rounded-lg border border-neutral-300 px-2 py-1.5 text-sm outline-none focus:border-neutral-500">
+                        <option value="">{t("projection.ruleNone")}</option>
+                        <option value="restricted">{t("dlp.restricted")}</option>
+                        <option value="confidential">{t("dlp.confidential")}</option>
+                      </select>
+                      <input aria-label={t("projection.ruleTargetLibrary")} value={draft.target_library} onChange={(e) => patchDraft(rule, { target_library: e.currentTarget.value })} className="rounded-lg border border-neutral-300 px-2 py-1.5 text-sm outline-none focus:border-neutral-500" />
+                      <button type="button" onClick={() => props.onSaveRule(draft)} className="rounded-lg bg-neutral-900 px-3 py-1.5 text-sm font-medium text-white hover:bg-neutral-700">{t("projection.ruleSave")}</button>
+                      <button type="button" onClick={() => props.onDeleteRule(rule.id)} className="rounded-lg border border-red-300 bg-red-50 px-3 py-1.5 text-sm font-medium text-red-700 hover:bg-red-100">{t("projection.ruleDelete")}</button>
+                    </div>
+                  </div>
+                );
+              })}
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    props.onSaveRule(newRule);
+                    setNewRule(blankRule);
+                  }}
+                  className="rounded-lg border border-neutral-300 bg-white px-3 py-1.5 text-sm font-medium hover:bg-neutral-100"
+                >
+                  {t("projection.ruleAdd")}
+                </button>
+                <input aria-label={t("projection.ruleName")} placeholder={t("projection.ruleName")} value={newRule.name} onChange={(e) => patchNew({ name: e.currentTarget.value })} className="rounded-lg border border-neutral-300 px-2 py-1.5 text-sm outline-none focus:border-neutral-500" />
+                <input aria-label={t("projection.ruleTargetSite")} placeholder="SITE-…" value={newRule.target_site} onChange={(e) => patchNew({ target_site: e.currentTarget.value })} className="rounded-lg border border-neutral-300 px-2 py-1.5 text-sm outline-none focus:border-neutral-500" />
+                <input aria-label={t("projection.ruleKeywords")} placeholder={t("projection.ruleKeywords")} value={newRule.keywords} onChange={(e) => patchNew({ keywords: e.currentTarget.value })} className="min-w-64 flex-1 rounded-lg border border-neutral-300 px-2 py-1.5 text-sm outline-none focus:border-neutral-500" />
+              </div>
+            </div>
+          )}
+        </div>
+      ) : null}
+
+      {projection === null ? (
+        props.projectionLoading ? null : (
+          <p className="mt-3 text-sm text-neutral-500">{t("projection.empty")}</p>
+        )
+      ) : (
+        <>
+          <div className="mt-4 grid gap-3 md:grid-cols-3 lg:grid-cols-6">
+            <div className="rounded-lg border border-neutral-200 bg-neutral-50 p-3">
+              <p className="text-xs text-neutral-500">{t("projection.totalToMigrate")}</p>
+              <p className="mt-1 text-lg font-semibold">{projection.total_files.toLocaleString()}</p>
+            </div>
+            <div className="rounded-lg border border-neutral-200 bg-neutral-50 p-3">
+              <p className="text-xs text-neutral-500">{t("projection.totalVolume")}</p>
+              <p className="mt-1 text-lg font-semibold">{formatBytes(projection.total_bytes)}</p>
+            </div>
+            <div className="rounded-lg border border-violet-200 bg-violet-50 p-3">
+              <p className="text-xs text-neutral-600">{t("projection.dedupGain")}</p>
+              <p className="mt-1 text-lg font-semibold">{formatBytes(projection.deduplicated_bytes)}</p>
+              <p className="text-xs text-neutral-600">×{projection.deduplicated_count.toLocaleString()}</p>
+            </div>
+            <div className="rounded-lg border border-amber-200 bg-amber-50 p-3">
+              <p className="text-xs text-neutral-600">{t("projection.rotArchived")}</p>
+              <p className="mt-1 text-lg font-semibold">{formatBytes(projection.rot_bytes)}</p>
+              <p className="text-xs text-neutral-600">×{projection.rot_archived_count.toLocaleString()}</p>
+            </div>
+            <div className="rounded-lg border border-red-200 bg-red-50 p-3">
+              <p className="text-xs text-red-700">{t("projection.restrictedRouted")}</p>
+              <p className="mt-1 text-lg font-semibold text-red-700">{projection.restricted_count.toLocaleString()}</p>
+            </div>
+            <div className="rounded-lg border border-neutral-200 bg-neutral-50 p-3">
+              <p className="text-xs text-neutral-500">{t("projection.unclassified")}</p>
+              <p className="mt-1 text-lg font-semibold">{projection.unclassified_count.toLocaleString()}</p>
+            </div>
+          </div>
+
+          <div className="mt-4 overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead>
+                <tr className="border-b border-neutral-200 text-neutral-500">
+                  <th className="px-2 py-2 font-medium">{t("projection.site")}</th>
+                  <th className="px-2 py-2 font-medium">{t("projection.volume")}</th>
+                  <th className="px-2 py-2 font-medium">{t("sessions.files")}</th>
+                  <th className="px-2 py-2 font-medium">{t("projection.filesWork")}</th>
+                  <th className="px-2 py-2 font-medium">{t("projection.filesToolbox")}</th>
+                  <th className="px-2 py-2 font-medium">{t("projection.filesOther")}</th>
+                  <th className="px-2 py-2 font-medium">{t("projection.dedupCount")}</th>
+                  <th className="px-2 py-2 font-medium">{t("projection.rotCount")}</th>
+                  <th className="px-2 py-2 font-medium">{t("projection.restrictedCount")}</th>
+                  <th className="px-2 py-2 font-medium">{t("projection.unclassified")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {projection.sites.map((site) => (
+                  <tr key={site.target_site} className="border-b border-neutral-100 align-top">
+                    <td className="px-2 py-2 font-medium">{site.target_site}</td>
+                    <td className="min-w-44 px-2 py-2">
+                      <div className="flex items-center gap-2">
+                        <div className="h-2.5 flex-1 rounded-full bg-neutral-100">
+                          <div className="h-2.5 rounded-full bg-neutral-900" style={{ width: `${Math.max(0, (site.total_bytes / maxBytes) * 100).toFixed(1)}%` }} />
+                        </div>
+                        <span className="whitespace-nowrap text-xs text-neutral-600">{formatBytes(site.total_bytes)}</span>
+                      </div>
+                    </td>
+                    <td className="px-2 py-2">{site.total_files.toLocaleString()}</td>
+                    <td className="px-2 py-2">{site.work_files_count.toLocaleString()}</td>
+                    <td className="px-2 py-2">{site.toolbox_files_count.toLocaleString()}</td>
+                    <td className="px-2 py-2">{site.other_files_count.toLocaleString()}</td>
+                    <td className="px-2 py-2">{site.deduplicated_count.toLocaleString()}</td>
+                    <td className="px-2 py-2">{site.rot_archived_count.toLocaleString()}</td>
+                    <td className="px-2 py-2">{site.restricted_count.toLocaleString()}</td>
+                    <td className="px-2 py-2">{site.unclassified_count.toLocaleString()}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          <p className="mt-3 text-xs text-neutral-500">{t("projection.note")}</p>
+
+          <div className="mt-4 grid gap-3 md:grid-cols-[1fr_auto] md:items-end">
+            <div>
+              <label htmlFor="projection-export-path" className="mb-1 block text-sm text-neutral-600">
+                {t("projection.exportPathLabel")}
+              </label>
+              <input
+                id="projection-export-path"
+                type="text"
+                value={props.projectionExportPath}
+                onChange={(e) => props.setProjectionExportPath(e.currentTarget.value)}
+                placeholder={t("projection.exportPathPlaceholder")}
+                className="w-full rounded-lg border border-neutral-300 px-3 py-1.5 text-sm outline-none focus:border-neutral-500"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={props.onExport}
+              className="rounded-lg border border-neutral-300 bg-white px-4 py-2 text-sm font-medium hover:bg-neutral-100"
+            >
+              {t("projection.exportPlan")}
+            </button>
+          </div>
+          {props.projectionExportSuccess ? (
+            <p className="mt-3 rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-700">{props.projectionExportSuccess}</p>
+          ) : null}
+        </>
+      )}
+    </section>
   );
 }

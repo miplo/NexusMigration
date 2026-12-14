@@ -278,3 +278,77 @@ export interface RecoveryInfo {
   recovered_count: number;
   recovered_session_ids: number[];
 }
+
+/** V1.2.1 — `ClassificationRule` (Rust `db::ClassificationRule`, matrice pôles). */
+export interface ClassificationRule {
+  id: number;
+  name: string;
+  priority: number;
+  keywords: string;
+  required_sensitivity: string | null;
+  target_site: string;
+  target_library: string;
+  target_subfolder: string | null;
+  enabled: boolean;
+}
+
+/** V1.2.1 — `ProjectionAction` (Rust `projector::ProjectionAction`). */
+export type ProjectionAction =
+  | "migrate"
+  | "migrate_restricted"
+  | "deduplicate"
+  | "archive_rot"
+  | "review";
+
+/** V1.2.1 — `ProjectionSiteSummary` (Rust `projector::ProjectionSiteSummary`). */
+export interface ProjectionSiteSummary {
+  target_site: string;
+  total_files: number;
+  total_bytes: number;
+  work_files_count: number;
+  toolbox_files_count: number;
+  other_files_count: number;
+  deduplicated_count: number;
+  rot_archived_count: number;
+  restricted_count: number;
+  unclassified_count: number;
+}
+
+/** V1.2.1 — `ProjectionSummary` (Rust `projector::ProjectionSummary`). */
+export interface ProjectionSummary {
+  session_id: number;
+  generated_at: string;
+  sites: ProjectionSiteSummary[];
+  total_files: number;
+  total_bytes: number;
+  deduplicated_count: number;
+  deduplicated_bytes: number;
+  rot_archived_count: number;
+  rot_bytes: number;
+  restricted_count: number;
+  unclassified_count: number;
+}
+
+/** V1.2.2 — `PrescanEntry` (Rust `structure_prescan::PrescanEntry`). */
+export interface PrescanEntry {
+  rel_path: string;
+  depth: number;
+  direct_dir_count: number;
+  modified_at: string | null;
+}
+
+/**
+ * V1.2.2 — `PrescanResults` (Rust `structure_prescan::PrescanResults`).
+ * Les tuples Rust `(String, Vec<String>)` / `(PrescanEntry, String)` sont
+ * sérialisés en tableaux JSON `[clé, valeur]`.
+ */
+export interface PrescanResults {
+  entries: PrescanEntry[];
+  potential_duplicates: [string, string[]][];
+  dormant_folders: PrescanEntry[];
+  old_folders: PrescanEntry[];
+  deep_trees: PrescanEntry[];
+  fourre_tout_folders: [PrescanEntry, string][];
+  total_dirs: number;
+}
+

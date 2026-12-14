@@ -1,4 +1,4 @@
-﻿# NexusMigration — v1.2.0
+﻿# NexusMigration — v1.2.2
 
 **NexusMigration** (par SYNÍR Studio) est une application bureautique Windows
 (Tauri v2 · Rust · React 19 · TypeScript) dédiée à l'**audit de partages de
@@ -122,6 +122,46 @@ données de l'application (`app_data_dir`), tables `sessions`,
 `remediation_log`.
 
 ## Notes de version
+
+### v1.2.2 — Pré-analyse dossiers, arrêt immédiat, verrou unique & 3 onglets
+
+- **Pré-analyse de structure (dossiers uniquement)** — nouveau bouton
+  « Pré-analyse de structure (Dossiers) » à côté du lancement du scan
+  (`structure_prescan.rs`, sans création de session en base) : parcours des
+  seuls répertoires et synthèse immédiate (total des dossiers, dormants
+  ≥ 5 ans sans modification, anciens ≥ 3 ans, arborescences profondes
+  `depth ≥ 5`, dossiers fourre-tout sur le nom de base — Divers, Vrac,
+  À trier, Nouveau dossier, Sauvegarde, Archives, Old — et doublons
+  potentiels par nom plié casse/accents, racine incluse à profondeur 0).
+  Dates de modification réelles (`modified_at`) et nombre de sous-dossiers
+  directs (`direct_dir_count`). Tests unitaires dédiés.
+- **Arrêt immédiat du scan en cours** — le bouton « Annuler » du formulaire
+  de lancement disparaît ; un bouton rouge « Stop — Arrêter le scan en
+  cours » apparaît dans « Suivi du scan » pendant le scan SMB **et** pendant
+  la pré-analyse (annulation coopérative vérifiée à chaque entrée, flag
+  partagé `cancel_scan` / commande `cancel_active_scan`). L'historique des
+  sessions antérieures reste intact après un arrêt.
+- **Verrou d'exécution unique des opérations lourdes** — garde RAII
+  (`OperationGuard`) côté backend : une seule opération lourde à la fois
+  (scan SMB, pré-analyse, diagnostic ROT, projection cible, application des
+  corrections), libérée sur toutes les sorties (succès, erreur, annulation).
+  État remonté au frontend par polling `is_any_task_running` (1 s) :
+  boutons de lancement désactivés pendant une opération, et **corbeille
+  désactivée** pour les sessions actives (`scanning` / `auditing` /
+  `migrating`), avec protection backend équivalente dans `delete_session`
+  (statuts `running` / `in_progress` / `scanning` / `auditing` /
+  `remediating`).
+- **Navigation en 3 onglets** — « Anomalies d'audit » / « Diagnostic &
+  Préconisations » (ROT) / « Architecture cible SharePoint » (projection,
+  matrice de classification éditable et export CSV cible, introduits en
+  v1.2.1 puis séparés de l'onglet diagnostic).
+- **Bandeau figé (sticky) corrigé** — replié via le chevron, le titre,
+  le sélecteur FR/EN et le bouton « ? » Notes de version restent toujours
+  visibles ; seul le contenu extensible (navigation, lancement, suivi) se
+  masque.
+- **Version portée à `1.2.2`** (`package.json`, `src-tauri/Cargo.toml`,
+  `src-tauri/tauri.conf.json`) ; traductions FR/EN complétées
+  (`prescan.*`, `scan.stop`, `tabs.projection`, `sessions.deleteActive`).
 
 ### v1.2.0 — Résilience, ergonomie, pédagogie & visualisations
 
