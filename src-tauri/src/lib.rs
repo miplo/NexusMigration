@@ -843,19 +843,195 @@ fn delete_classification_rule(rule_id: i64, state: State<'_, AppState>) -> Resul
     db::delete_classification_rule(&conn, rule_id).map_err(|e| format!("Échec suppression règle {rule_id} : {e}"))
 }
 
-/// V1.2.1 : calcule la projection cible SharePoint d'une session
-/// (`projector::project_session_to_target`) en `spawn_blocking` (SHA-256 disque).
+/// Événement Tauri émis vers la fenêtre pendant la projection cible (v1.2.3).
+const PROJECTION_PROGRESS_EVENT: &str = "projection-progress";
+
+/// Payload de l'événement `"projection-progress"` (v1.2.3) : étape courante
+/// (`classifying` / `deduplicating` / `persisting` / `done`) + pourcentage
+/// global + compteur de fichiers traités. Traduit côté frontend via i18n.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectionProgressPayload {
+    pub session_id: i64,
+    pub step: String,
+    pub percent: f64,
+    pub files_processed: i64,
+    pub total_files: i64,
+    pub finished: bool,
+}
+
+/// V1.2.1 : calcule la projection cible SharePoint d'une session en
+/// `spawn_blocking`. Correctif v1.2.3 (gel / blocage de l'UI) : le verrou DB
+/// n'est tenu que brièvement (lecture initiale, chaque lot de persistance,
+/// résumé final) et jamais pendant le calcul (classification/dédup/disk SHA)
+/// — la matrice des pôles reste donc configurable pendant le calcul (les
+/// modifications prises en compte au prochain lancement). La progression est
+/// relayée vers le frontend via `projection-progress` (canal mpsc + thread
+/// relais, même patron que `analyze_organization`).
 #[tauri::command]
-async fn run_target_projection(session_id: String, state: State<'_, AppState>) -> Result<projector::ProjectionSummary, String> {
+async fn run_target_projection(
+    session_id: String,
+    window: tauri::Window,
+    state: State<'_, AppState>,
+) -> Result<projector::ProjectionSummary, String> {
     // Verrouillage unique RAII (v1.2.2).
     let _operation_guard = state.acquire_operation()?;
     let db = state.db_arc();
     tokio::task::spawn_blocking(move || {
-        let conn = db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
-        projector::project_session_to_target(&conn, &session_id)
+        let sid: i64 = session_id
+            .parse()
+            .map_err(|_| format!("session_id invalide : {session_id:?}"))?;
+        let (progress_tx, progress_rx) =
+            std::sync::mpsc::sync_channel::<projector::ProjectionProgress>(32);
+        let forwarder = std::thread::spawn(move || {
+            while let Ok(progress) = progress_rx.recv() {
+                let _ = window.emit(
+                    PROJECTION_PROGRESS_EVENT,
+                    ProjectionProgressPayload {
+                        session_id: progress.session_id,
+                        step: progress.step.as_str().to_string(),
+                        percent: progress.percent,
+                        files_processed: progress.files_processed,
+                        total_files: progress.total_files,
+                        finished: progress.finished,
+                    },
+                );
+            }
+        });
+        let send = |p: projector::ProjectionProgress| {
+            let _ = progress_tx.send(p);
+        };
+
+        // Phase 1 : lecture des données sous verrou DB bref.
+        let input = {
+            let conn = db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+            projector::load_projection_input(&conn, sid)?
+        };
+
+        // Phase 2 : calcul sans verrou DB (classification + dédoublonnage).
+        let send_cb: &(dyn Fn(projector::ProjectionProgress) + Send + Sync) = &send;
+        let decisions = projector::compute_projection_decisions(&input, sid, Some(send_cb));
+
+        // Phase 3 : persistance par lots transactionnels. Chaque lot prend le
+        // verrou DB brièvement (`persist_projection_batch`, aucune émission de
+        // progression sous verrou), puis la progression globale 90-100 % —
+        // monotone sur l'ensemble des lots — est émise hors verrou.
+        let total_files = input.files.len() as i64;
+        let mut persisted: i64 = 0;
+        let mut result: Result<(), String> = Ok(());
+        send(crate::projector::ProjectionProgress {
+            session_id: sid,
+            step: projector::ProjectionStep::Persisting,
+            percent: 90.0,
+            files_processed: 0,
+            total_files,
+            finished: false,
+        });
+        for chunk_start in (0..input.files.len()).step_by(projector::PERSIST_CHUNK) {
+            let chunk_end = (chunk_start + projector::PERSIST_CHUNK).min(input.files.len());
+            let step_result = {
+                let conn = db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+                projector::persist_projection_batch(
+                    &conn,
+                    &input.files[chunk_start..chunk_end],
+                    &decisions[chunk_start..chunk_end],
+                )
+            };
+            match step_result {
+                Ok(()) => {
+                    persisted += (chunk_end - chunk_start) as i64;
+                    let ratio = if total_files > 0 {
+                        persisted as f64 / total_files as f64
+                    } else {
+                        1.0
+                    };
+                    send(crate::projector::ProjectionProgress {
+                        session_id: sid,
+                        step: projector::ProjectionStep::Persisting,
+                        percent: 90.0 + ratio * 10.0,
+                        files_processed: persisted,
+                        total_files,
+                        finished: false,
+                    });
+                }
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+
+        // V1.2.4 — persistance du snapshot du résumé de projection dans la
+        // table `session_reports` AVANT l'émission `Done` : à la réouverture
+        // (ou à la resélection de la session dans l'historique), l'onglet
+        // « Architecture cible » retrouve son dernier résumé sans recalcul.
+        // Échec journalisé uniquement : le résumé reste retourné au frontend.
+        if result.is_ok() {
+            let summary = projector::build_summary_from(&input.files, &decisions, sid);
+            let persisted_snapshot = (|| -> Result<(), String> {
+                let json = serde_json::to_string(&summary).map_err(|e| e.to_string())?;
+                let conn = db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+                db::save_projection_summary(&conn, sid, &json, &summary.generated_at.to_rfc3339())
+                    .map_err(|e| e.to_string())
+            })();
+            if let Err(msg) = persisted_snapshot {
+                eprintln!("[NexusMigrate] V1.2.4 : échec sauvegarde résumé projection session {sid} : {msg}");
+            }
+        }
+
+        if result.is_ok() {
+            send(crate::projector::ProjectionProgress {
+                session_id: sid,
+                step: projector::ProjectionStep::Done,
+                percent: 100.0,
+                files_processed: total_files,
+                total_files,
+                finished: true,
+            });
+        }
+        // `send` emprunte `progress_tx` (closure `Copy`) : clore le canal
+        // suffit à terminer le thread relais, puis on l'attend.
+        drop(progress_tx);
+        let _ = forwarder.join();
+        result?;
+        Ok(projector::build_summary_from(&input.files, &decisions, sid))
     })
     .await
     .map_err(|e| format!("Tâche de projection terminée anormalement : {e}"))?
+}
+
+/// V1.2.4 — relit le dernier résumé de projection cible persisté pour une
+/// session, sans recalcul : snapshot JSON de `session_reports` en priorité ;
+/// à défaut (sessions projetées avant la v1.2.4, dont seuls les `projected_*`
+/// existent en base), reconstruction depuis ces lignes via
+/// `projector::rebuild_summary_from_db`, puis mise en cache du snapshot
+/// (échec de cache journalisé uniquement). Retourne `Ok(None)` si la
+/// session n'a jamais été projetée (onglet « Architecture cible » vide).
+#[tauri::command]
+fn get_projection_summary(
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Result<Option<projector::ProjectionSummary>, String> {
+    let id: i64 = session_id
+        .parse()
+        .map_err(|_| format!("session_id invalide : {session_id:?}"))?;
+    let conn = state.db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+    let snapshot = db::load_projection_summary(&conn, id)
+        .map_err(|e| format!("Échec lecture résumé projection (session {id}) : {e}"))?;
+    if let Some(json) = snapshot {
+        let summary: projector::ProjectionSummary = serde_json::from_str(&json)
+            .map_err(|e| format!("Résumé projection corrompu (session {id}) : {e}"))?;
+        return Ok(Some(summary));
+    }
+    // Rétrocompatibilité ≤ v1.2.3 : reconstruire depuis les lignes projetées.
+    let rebuilt = projector::rebuild_summary_from_db(&conn, id)?;
+    if let Some(summary) = &rebuilt {
+        // Mise en cache du snapshot reconstruit (best effort).
+        if let Ok(json) = serde_json::to_string(summary)
+            && let Err(e) = db::save_projection_summary(&conn, id, &json, &summary.generated_at.to_rfc3339()) {
+                eprintln!("[NexusMigrate] V1.2.4 : cache résumé projection session {id} échoué : {e}");
+        }
+    }
+    Ok(rebuilt)
 }
 
 /// V1.2.1 : exporte le plan de migration cible en CSV (BOM UTF-8).
@@ -919,14 +1095,73 @@ async fn analyze_organization(
                 );
             }
         });
-        let conn = db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
-        let result = crate::org_analyzer::analyze_session_organization(&conn, &session_id, &progress_tx);
+        // V1.2.3 — verrou DB tenu uniquement pendant la lecture initiale ;
+        // le calcul (métriques ROT + lectures disque SHA-256) s'exécute hors
+        // verrou pour ne jamais bloquer l'UI pendant l'analyse.
+        let sid: i64 = session_id.parse().map_err(|_| format!("session_id invalide : {session_id:?}"))?;
+        let input = {
+            let conn = db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+            crate::org_analyzer::load_org_input(&conn, sid)
+        };
+        let result = match input {
+            Ok(input) => crate::org_analyzer::analyze_org_input(&input, sid, &progress_tx),
+            Err(e) => Err(e),
+        };
+        // V1.2.4 — persistance du snapshot du diagnostic dans la table
+        // `session_reports`, afin de le retrouver à la réouverture du
+        // logiciel et à chaque sélection de la session dans l'historique
+        // (même patron que les anomalies d'audit, déjà persistées).
+        // L'échec d'écriture est journalisé mais ne fait pas échouer le
+        // calcul : l'utilisateur voit toujours son diagnostic immédiatement.
+        if let Ok(report) = &result {
+            match serde_json::to_string(report) {
+                Ok(json) => {
+                    let conn = db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"));
+                    match conn {
+                        Ok(conn) => {
+                            if let Err(e) = db::save_org_report(
+                                &conn,
+                                sid,
+                                &json,
+                                &report.generated_at.to_rfc3339(),
+                            ) {
+                                eprintln!("[NexusMigrate] V1.2.4 : échec sauvegarde diagnostic session {sid} : {e}");
+                            }
+                        }
+                        Err(msg) => eprintln!("[NexusMigrate] V1.2.4 : {msg}"),
+                    }
+                }
+                Err(e) => eprintln!("[NexusMigrate] V1.2.4 : sérialisation diagnostic session {sid} échouée : {e}"),
+            }
+        }
         drop(progress_tx);
         let _ = forwarder.join();
         result
     })
     .await
     .map_err(|e| format!("Tâche d'analyse organisationnelle terminée anormalement : {e}"))?
+}
+
+/// V1.2.4 — relit le dernier diagnostic organisationnel persisté pour une
+/// session (table `session_reports`), sans recalcul (aucune lecture disque,
+/// aucun SHA-256). Retourne `Ok(None)` si aucun diagnostic n'a encore été
+/// calculé pour cette session (onglet « Diagnostic & Préconisations » vide).
+/// Même patron que `get_audit_issues` pour les anomalies d'audit.
+#[tauri::command]
+fn get_org_report(
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Result<Option<crate::org_analyzer::OrgDiagnosticReport>, String> {
+    let id: i64 = session_id
+        .parse()
+        .map_err(|_| format!("session_id invalide : {session_id:?}"))?;
+    let conn = state.db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+    let json = db::load_org_report(&conn, id)
+        .map_err(|e| format!("Échec lecture diagnostic (session {id}) : {e}"))?;
+    json.map(|j| {
+        serde_json::from_str(&j).map_err(|e| format!("Diagnostic corrompu (session {id}) : {e}"))
+    })
+    .transpose()
 }
 
 
@@ -989,7 +1224,10 @@ pub fn run() {
             save_classification_rule,
             delete_classification_rule,
             run_target_projection,
-            export_target_migration_csv
+            export_target_migration_csv,
+            // V1.2.4 — relecture des rapports persistés par session.
+            get_org_report,
+            get_projection_summary
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

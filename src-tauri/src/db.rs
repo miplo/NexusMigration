@@ -453,6 +453,14 @@ CREATE TABLE IF NOT EXISTS classification_rules (
     enabled INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_classification_rules_priority ON classification_rules(priority, id);
+CREATE TABLE IF NOT EXISTS session_reports (
+    session_id INTEGER PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    org_report_json TEXT,
+    org_report_at TEXT,
+    projection_summary_json TEXT,
+    projection_generated_at TEXT,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 CREATE TRIGGER IF NOT EXISTS update_sessions_updated_at
 AFTER UPDATE ON sessions
 BEGIN
@@ -550,6 +558,7 @@ struct RecoveryStats {
     remediation_log: usize,
     audit_issues: usize,
     scanned_files: usize,
+    session_reports: usize,
 }
 
 /// Supprime intégralement une session et ses données associées.
@@ -564,6 +573,13 @@ fn delete_session_data(tx: &rusqlite::Transaction<'_>, session_id: i64) -> DbRes
         "DELETE FROM audit_issues WHERE session_id = ?1",
         params![session_id],
     )?;
+    // V1.2.4 — snapshot des rapports par session (table `session_reports`) :
+    // supprimé explicitement pour fonctionner même si `PRAGMA foreign_keys`
+    // est désactivé sur la connexion (le `ON DELETE CASCADE` reste un filet).
+    let session_reports = tx.execute(
+        "DELETE FROM session_reports WHERE session_id = ?1",
+        params![session_id],
+    )?;
     let scanned_files = tx.execute(
         "DELETE FROM scanned_files WHERE session_id = ?1",
         params![session_id],
@@ -573,6 +589,7 @@ fn delete_session_data(tx: &rusqlite::Transaction<'_>, session_id: i64) -> DbRes
         remediation_log,
         audit_issues,
         scanned_files,
+        session_reports,
     })
 }
 
@@ -611,8 +628,8 @@ pub fn recover_interrupted_sessions(conn: &mut Connection) -> DbResult<Vec<i64>>
         let stats = delete_session_data(&tx, *session_id)?;
         eprintln!(
             "[NexusMigrate] Récupération v1.2.0 : session interrompue {session_id} \
-             supprimée (remediation_log={}, audit_issues={}, scanned_files={}).",
-            stats.remediation_log, stats.audit_issues, stats.scanned_files
+             supprimée (remediation_log={}, audit_issues={}, session_reports={}, scanned_files={}).",
+            stats.remediation_log, stats.audit_issues, stats.session_reports, stats.scanned_files
         );
     }
     tx.commit()?;
@@ -1091,6 +1108,98 @@ pub struct TargetMigrationRow {
     pub projection_reason: Option<String>,
 }
 
+/// V1.2.4 — Persistance des rapports d'analyse par session.
+///
+/// Avant la v1.2.4, le diagnostic organisationnel (`OrgDiagnosticReport`) et
+/// le résumé de projection (`ProjectionSummary`) n'existaient qu'en mémoire
+/// frontend : à la réouverture du logiciel (ou après une simple
+/// resélection d'une ligne d'historique), l'onglet « Diagnostic » et
+/// l'onglet « Architecture cible » réapparaissaient vides, alors que les
+/// « Anomalies d'audit » — persistées en SQLite — survivaient.
+///
+/// La table `session_reports` (une ligne par session, cascade suppression)
+/// stocke le snapshot JSON du dernier diagnostic calculé et du dernier
+/// résumé de projection calculé pour cette session. Les valeurs sont des
+/// JSON brutes (sérialisation par les appelants) : le module `db` reste
+/// agnostique des types de rapports. Le rechargement à la sélection d'une
+/// session est assuré par les commandes `get_org_report` /
+/// `get_projection_summary` (`lib.rs`, v1.2.4).
+///
+/// Enregistre (upsert) le diagnostic organisationnel d'une session.
+/// `json` : sérialisation JSON de `OrgDiagnosticReport` ;
+/// `generated_at_rfc3339` : horodatage du calcul (colonne d'audit).
+pub fn save_org_report(
+    conn: &Connection,
+    session_id: i64,
+    json: &str,
+    generated_at_rfc3339: &str,
+) -> DbResult<()> {
+    conn.execute(
+        "INSERT INTO session_reports (session_id, org_report_json, org_report_at, updated_at) \
+         VALUES (?1, ?2, ?3, datetime('now')) \
+         ON CONFLICT(session_id) DO UPDATE SET \
+             org_report_json = excluded.org_report_json, \
+             org_report_at = excluded.org_report_at, \
+             updated_at = datetime('now')",
+        params![session_id, json, generated_at_rfc3339],
+    )?;
+    Ok(())
+}
+
+/// Lit le JSON du dernier diagnostic d'une session.
+/// `Ok(None)` si aucun diagnostic n'a encore été calculé pour cette session.
+pub fn load_org_report(conn: &Connection, session_id: i64) -> DbResult<Option<String>> {
+    let row = conn.query_row(
+        "SELECT org_report_json FROM session_reports WHERE session_id = ?1",
+        params![session_id],
+        |row| row.get::<_, Option<String>>(0),
+    );
+    match row {
+        Ok(v) => Ok(v.filter(|s| !s.trim().is_empty())),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Enregistre (upsert) le résumé de projection cible d'une session.
+/// `json` : sérialisation JSON de `ProjectionSummary` ;
+/// `generated_at_rfc3339` : horodatage du calcul (colonne d'audit).
+/// Préserve le snapshot de diagnostic existant (upsert partiel).
+pub fn save_projection_summary(
+    conn: &Connection,
+    session_id: i64,
+    json: &str,
+    generated_at_rfc3339: &str,
+) -> DbResult<()> {
+    conn.execute(
+        "INSERT INTO session_reports (session_id, org_report_json, projection_summary_json, projection_generated_at, updated_at) \
+         VALUES (?1, NULL, ?2, ?3, datetime('now')) \
+         ON CONFLICT(session_id) DO UPDATE SET \
+             projection_summary_json = excluded.projection_summary_json, \
+             projection_generated_at = excluded.projection_generated_at, \
+             updated_at = datetime('now')",
+        params![session_id, json, generated_at_rfc3339],
+    )?;
+    Ok(())
+}
+
+/// Lit le JSON du dernier résumé de projection d'une session.
+/// `Ok(None)` si aucune projection n'a livré de snapshot pour cette session
+/// (sessions d'avant la v1.2.4 : le résumé est alors reconstruit depuis les
+/// lignes `projected_*` par `projector::rebuild_summary_from_db`).
+pub fn load_projection_summary(conn: &Connection, session_id: i64) -> DbResult<Option<String>> {
+    let row = conn.query_row(
+        "SELECT projection_summary_json FROM session_reports WHERE session_id = ?1",
+        params![session_id],
+        |row| row.get::<_, Option<String>>(0),
+    );
+    match row {
+        Ok(v) => Ok(v.filter(|s| !s.trim().is_empty())),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Toutes les lignes du plan de migration cible d'une session (triées par chemin).
 pub fn get_target_migration_rows(conn: &Connection, session_id: i64) -> DbResult<Vec<TargetMigrationRow>> {
     let has_session: i64 = conn.query_row("SELECT COUNT(*) FROM sessions WHERE id = ?1", params![session_id], |r| r.get(0))?;
@@ -1563,6 +1672,22 @@ mod tests {
 
         // Session déjà absente : false, sans erreur.
         assert!(!delete_session(&mut conn, id).unwrap());
+    }
+
+    #[test]
+    fn session_reports_upserts_partiels_preservent_autre_snapshot() {
+        let tmp = NamedTempFile::new().unwrap();
+        let mut conn = init_db(tmp.path().to_str().unwrap()).unwrap();
+        let id = create_session(&conn, "Snapshots", r"C:\src").unwrap();
+        save_projection_summary(&conn, id, "{\"proj\":1}", "2026-01-01T00:00:00Z").unwrap();
+        assert_eq!(load_org_report(&conn, id).unwrap(), None);
+        save_org_report(&conn, id, "{\"org\":1}", "2026-01-02T00:00:00Z").unwrap();
+        assert_eq!(load_projection_summary(&conn, id).unwrap().as_deref(), Some("{\"proj\":1}"));
+        save_projection_summary(&conn, id, "{\"proj\":2}", "2026-01-03T00:00:00Z").unwrap();
+        assert_eq!(load_org_report(&conn, id).unwrap().as_deref(), Some("{\"org\":1}"));
+        assert_eq!(load_projection_summary(&conn, id).unwrap().as_deref(), Some("{\"proj\":2}"));
+        assert!(delete_session(&mut conn, id).unwrap());
+        assert_eq!(count_for_session(&conn, "session_reports", id), 0);
     }
 
     #[test]

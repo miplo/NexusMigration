@@ -119,6 +119,7 @@
     "selectSession": "Sélectionnez une session dans l'historique.",
     "loading": "Analyse organisationnelle en cours…",
     "empty": "Aucun diagnostic généré pour cette session.",
+    "generatedAt": "Calculé le {{date}}",
     "kpiUsefulTitle": "Volume utile à migrer",
     "kpiUsefulSub": "sur {{total}} brut ({{files}} fichiers)",
     "kpiRotTitle": "ROT récupérable",
@@ -179,7 +180,7 @@
   },
   "releaseNotes": {
     "button": "Notes de version",
-    "title": "Notes de version — NexusMigrate v1.2.2",
+    "title": "Notes de version — NexusMigrate v1.2.4",
     "loading": "Chargement des notes de version…",
     "close": "Fermer"
   },
@@ -191,6 +192,15 @@
     "recommendations": "Génération des préconisations…",
     "done": "Analyse terminée",
     "filesProcessed": "{{processed}} / {{total}} fichiers traités"
+  },
+  "projectionProgress": {
+    "title": "Projection cible en cours",
+    "classifying": "Classification par la matrice des pôles…",
+    "deduplicating": "Dédoublonnage inter-blocs (SHA-256 des candidats)…",
+    "persisting": "Enregistrement du plan de migration…",
+    "done": "Projection terminée",
+    "filesProcessed": "{{processed}} / {{total}} fichiers traités",
+    "matrixHint": "La matrice des pôles reste configurable pendant le calcul ; les modifications sont prises en compte au prochain lancement de la projection."
   },
   "orgCharts": {
     "volumeDistribution": "Répartition du volume",
@@ -226,6 +236,7 @@
     "running": "Projection en cours…",
     "selectSession": "Sélectionnez une session dans l'historique.",
     "empty": "Aucune projection calculée pour cette session.",
+    "generatedAt": "Calculée le {{date}}",
     "configureToggle": "Configurer la matrice des pôles",
     "configureHint": "Mots-clés séparés par « ; » (insensibles à la casse et aux accents). « {sub_pole} » = sous-pôle déduit du chemin source.",
     "ruleName": "Nom",

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
 use rusqlite::Connection;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::db::{self, ClassificationRule, ProjectionFileRow, SensitivityLevel};
 use crate::org_analyzer::{hash_file, is_trivial_name, DEFAULT_OBSOLETE_DAYS, HASH_MAX_BYTES};
@@ -21,6 +21,73 @@ pub const UNCLASSIFIED_SITE: &str = "SITE-DIRECTION";
 pub const UNCLASSIFIED_BUCKET: &str = "A_CLASSER";
 pub const RH_SITE: &str = "SITE-RH";
 pub const COMPTA_SITE: &str = "SITE-COMPTA";
+
+/// V1.2.3 — étape courante de la projection, codes stables traduits côté
+/// frontend (i18n `projectionProgress.*`) pour l'indicateur d'activité.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectionStep {
+    /// Classification des fichiers par la matrice des pôles (0-60 %).
+    Classifying,
+    /// Dédoublonnage inter-blocs (lecture SHA-256 des seuls candidats) (60-90 %).
+    Deduplicating,
+    /// Persistance transactionnelle des décisions en base (90-100 %).
+    Persisting,
+    /// Projection terminée.
+    Done,
+}
+
+impl ProjectionStep {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ProjectionStep::Classifying => "classifying",
+            ProjectionStep::Deduplicating => "deduplicating",
+            ProjectionStep::Persisting => "persisting",
+            ProjectionStep::Done => "done",
+        }
+    }
+}
+
+/// Événement de progression émis pendant la projection (converti en
+/// événement Tauri `projection-progress` par `lib.rs`, v1.2.3).
+#[derive(Debug, Clone)]
+pub struct ProjectionProgress {
+    pub session_id: i64,
+    pub step: ProjectionStep,
+    /// Pourcentage global estimé (0-100).
+    pub percent: f64,
+    pub files_processed: i64,
+    pub total_files: i64,
+    pub finished: bool,
+}
+
+/// Callback de progression : peut être `None` (tests / appelants sans UI).
+pub type ProjectionProgressCallback<'a> = Option<&'a (dyn Fn(ProjectionProgress) + Send + Sync)>;
+
+fn emit_progress(
+    callback: ProjectionProgressCallback<'_>,
+    session_id: i64,
+    step: ProjectionStep,
+    percent: f64,
+    files_processed: i64,
+    total_files: i64,
+) {
+    if let Some(cb) = callback {
+        cb(ProjectionProgress {
+            session_id,
+            step,
+            percent: percent.clamp(0.0, 100.0),
+            files_processed,
+            total_files,
+            finished: matches!(step, ProjectionStep::Done),
+        });
+    }
+}
+
+/// V1.2.3 — taille des lots de persistance transactionnelle : une
+/// transaction SQLite par lot (au lieu d'un commit autocommit par fichier).
+/// Public : `lib.rs` orchestre la persistance lot par lot (verrou DB bref
+/// par lot + progression globale émise hors verrou).
+pub const PERSIST_CHUNK: usize = 500;
 
 const COMPTA_FALLBACK_KEYWORDS: &[&str] = &[
     "compta", "comptabilite", "budget", "facture", "mandat", "titre", "rib", "iban",
@@ -122,10 +189,26 @@ impl ProjectionAction {
             ProjectionAction::Review => "review",
         }
     }
+
+    /// V1.2.4 — inverse de `as_str` : tolère les valeurs inconnues (retourne
+    /// `None`) pour reconstruire un résumé depuis la base (lignes projetées
+    /// des sessions calculées avant la v1.2.4).
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "migrate" => Some(Self::Migrate),
+            "migrate_restricted" => Some(Self::MigrateRestricted),
+            "deduplicate" => Some(Self::Deduplicate),
+            "archive_rot" => Some(Self::ArchiveRot),
+            "review" => Some(Self::Review),
+            _ => None,
+        }
+    }
 }
 
 /// Agrégat par site cible.
-#[derive(Debug, Clone, Default, Serialize)]
+/// V1.2.4 : `Deserialize` ajouté pour relire les snapshots JSON de
+/// `session_reports` (résumé de projection persisté par session).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProjectionSiteSummary {
     pub target_site: String,
     pub total_files: i64,
@@ -140,7 +223,9 @@ pub struct ProjectionSiteSummary {
 }
 
 /// Résumé global d'une projection (frontend).
-#[derive(Debug, Clone, Serialize)]
+/// V1.2.4 : `Deserialize` ajouté pour relire les snapshots JSON de
+/// `session_reports` (résumé de projection persisté par session).
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectionSummary {
     pub session_id: i64,
     pub generated_at: DateTime<Utc>,
@@ -156,8 +241,13 @@ pub struct ProjectionSummary {
 }
 
 /// Décision calculée pour un fichier (avant écriture en base).
+///
+/// Publique depuis la v1.2.3 : l'orchestration dans `lib.rs` calcule les
+/// décisions hors verrou DB, persiste les lots un par un sous verrou bref,
+/// puis construit le résumé — sans jamais exposer `Decision` au frontend
+/// (elle n'est pas sérialisée).
 #[derive(Debug, Clone)]
-struct Decision {
+pub struct Decision {
     site: Option<String>,
     library: Option<String>,
     projected_path: Option<String>,
@@ -349,17 +439,22 @@ fn load_session_and_rules(conn: &Connection, session_id: i64) -> Result<(String,
     Ok((source_path, rules))
 }
 
-/// Dédoublonnage inter-blocs : regroupement par empreinte SHA-256
-/// (fichiers <= 100 Mo existant sur disque) sinon par couple
-/// (nom normalisé, taille). Le gardien est l'occurrence `DOSSIERS DE
-/// TRAVAIL` d'abord, puis le chemin le plus court, puis l'`id` minimal.
+/// Dédoublonnage inter-blocs en deux passes (v1.2.3) : regroupement
+/// préalable par couple (taille, nom normalisé), puis lecture SHA-256 des
+/// seuls candidats multi-occurrences <= 100 Mo. Les fichiers dont le couple
+/// (taille, nom) est unique ne touchent pas le disque. Le gardien est
+/// l'occurrence `DOSSIERS DE TRAVAIL` d'abord, puis le chemin le plus
+/// court, puis l'`id` minimal.
 fn apply_deduplication(
     files: &[ProjectionFileRow],
     decisions: &mut [Decision],
     source_path: &str,
+    session_id: i64,
+    progress: ProjectionProgressCallback<'_>,
 ) {
     let root = PathBuf::from(source_path);
-    let mut by_key: HashMap<String, Vec<usize>> = HashMap::new();
+    // Passe 1 : candidats par (taille, nom normalisé), sans lecture disque.
+    let mut by_candidate: HashMap<(i64, String), Vec<usize>> = HashMap::new();
     for (idx, file) in files.iter().enumerate() {
         if file.size_bytes <= 0 {
             continue;
@@ -367,16 +462,73 @@ fn apply_deduplication(
         if matches!(decisions[idx].action, ProjectionAction::ArchiveRot | ProjectionAction::Deduplicate) {
             continue;
         }
-        let key = if file.size_bytes <= HASH_MAX_BYTES {
+        by_candidate
+            .entry((file.size_bytes, fold(&file.name)))
+            .or_default()
+            .push(idx);
+    }
+
+    let candidate_groups: Vec<Vec<usize>> = by_candidate
+        .into_values()
+        .filter(|indices| indices.len() > 1)
+        .collect();
+    let total_candidates: i64 = candidate_groups.iter().map(|g| g.len() as i64).sum();
+    emit_progress(
+        progress,
+        session_id,
+        ProjectionStep::Deduplicating,
+        60.0,
+        0,
+        files.len() as i64,
+    );
+
+    // Passe 2 : SHA-256 uniquement pour les candidats <= 100 Mo existant sur
+    // disque ; les groupes > 100 Mo gardent la clé (taille, nom).
+    let mut by_key: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut hashed: i64 = 0;
+    for group in &candidate_groups {
+        let candidate_size = files[group[0]].size_bytes;
+        if candidate_size > HASH_MAX_BYTES {
+            let key = format!("sz:{}:{}", candidate_size, fold(&files[group[0]].name));
+            by_key.entry(key).or_default().extend(group.iter().copied());
+            hashed += group.len() as i64;
+            continue;
+        }
+        for &idx in group {
+            let file = &files[idx];
             let full = root.join(file.relative_path.replace('/', std::path::MAIN_SEPARATOR_STR));
-            match hash_file(&full) {
+            let key = match hash_file(&full) {
                 Some(h) => format!("sha:{h}"),
                 None => format!("sz:{}:{}", file.size_bytes, fold(&file.name)),
+            };
+            by_key.entry(key).or_default().push(idx);
+            hashed += 1;
+            if hashed % 250 == 0 || hashed == total_candidates {
+                let ratio = if total_candidates > 0 {
+                    hashed as f64 / total_candidates as f64
+                } else {
+                    1.0
+                };
+                emit_progress(
+                    progress,
+                    session_id,
+                    ProjectionStep::Deduplicating,
+                    60.0 + ratio * 30.0,
+                    hashed,
+                    total_candidates,
+                );
             }
-        } else {
-            format!("sz:{}:{}", file.size_bytes, fold(&file.name))
-        };
-        by_key.entry(key).or_default().push(idx);
+        }
+    }
+    if total_candidates == 0 {
+        emit_progress(
+            progress,
+            session_id,
+            ProjectionStep::Deduplicating,
+            90.0,
+            0,
+            0,
+        );
     }
 
     for indices in by_key.values() {
@@ -409,22 +561,85 @@ fn apply_deduplication(
     }
 }
 
-/// Projette une session vers l'architecture cible SharePoint : pour chaque
-/// fichier, décide site/bibliothèque/chemin/action/motif, dédoublonne les
-/// copies inter-blocs, persiste en base et retourne le résumé agrégé.
-pub fn project_session_to_target(conn: &Connection, session_id: &str) -> Result<ProjectionSummary, String> {
-    let sid: i64 = session_id.parse().map_err(|_| format!("session_id invalide : {session_id:?}"))?;
+/// Vue chargée pour le moteur de projection (v1.2.3) : `source_path` +
+/// matrice + lignes de fichiers, lues sous verrou DB bref par `lib.rs`.
+pub struct ProjectionInput {
+    pub source_path: String,
+    pub rules: Vec<ClassificationRule>,
+    pub files: Vec<ProjectionFileRow>,
+}
+
+/// Lecture des données de projection (session, matrice, fichiers) : à
+/// exécuter sous le verrou DB par l'appelant, brièvement.
+pub fn load_projection_input(conn: &Connection, sid: i64) -> Result<ProjectionInput, String> {
+    let (source_path, rules) = load_session_and_rules(conn, sid)?;
+    let files = db::list_files_for_projection(conn, sid)
+        .map_err(|e| format!("Échec lecture fichiers (session {sid}) : {e}"))?;
+    Ok(ProjectionInput {
+        source_path,
+        rules,
+        files,
+    })
+}
+
+/// Calcul des décisions (classification 0-60 % + dédoublonnage 60-90 %) :
+/// aucun accès DB — les lectures disque SHA-256 restent limitées aux
+/// candidats multi-occurrences (v1.2.3).
+pub fn compute_projection_decisions(
+    input: &ProjectionInput,
+    session_id: i64,
+    progress: ProjectionProgressCallback<'_>,
+) -> Vec<Decision> {
     let now = Utc::now();
     let cutoff = now - chrono::Duration::days(DEFAULT_OBSOLETE_DAYS);
-    let (source_path, rules) = load_session_and_rules(conn, sid)?;
-    let files = db::list_files_for_projection(conn, sid).map_err(|e| format!("Échec lecture fichiers (session {sid}) : {e}"))?;
+    let files = &input.files;
+    let total_files = files.len() as i64;
+    emit_progress(
+        progress,
+        session_id,
+        ProjectionStep::Classifying,
+        0.0,
+        0,
+        total_files,
+    );
+    let mut decisions: Vec<Decision> = Vec::with_capacity(files.len());
+    for (index, file) in files.iter().enumerate() {
+        decisions.push(decide(file, &input.rules, cutoff));
+        let processed = (index + 1) as i64;
+        if processed % 250 == 0 || processed == total_files {
+            let ratio = if total_files > 0 {
+                processed as f64 / total_files as f64
+            } else {
+                1.0
+            };
+            emit_progress(
+                progress,
+                session_id,
+                ProjectionStep::Classifying,
+                ratio * 60.0,
+                processed,
+                total_files,
+            );
+        }
+    }
+    apply_deduplication(files, &mut decisions, &input.source_path, session_id, progress);
+    decisions
+}
 
-    let mut decisions: Vec<Decision> = files.iter().map(|f| decide(f, &rules, cutoff)).collect();
-    apply_deduplication(&files, &mut decisions, &source_path);
-
+/// Persiste **un lot** de décisions dans une seule transaction SQLite
+/// (v1.2.3). Aucun événement de progression ici : l'appelant (`lib.rs`)
+/// émet la progression **hors verrou DB**, après libération du verrou, avec
+/// les compteurs globaux. À exécuter sous le verrou DB, lot par lot.
+pub fn persist_projection_batch(
+    conn: &Connection,
+    files: &[ProjectionFileRow],
+    decisions: &[Decision],
+) -> Result<(), String> {
+    debug_assert_eq!(files.len(), decisions.len());
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     for (file, decision) in files.iter().zip(decisions.iter()) {
         db::update_file_projection(
-            conn,
+            &tx,
             file.id,
             decision.site.as_deref(),
             decision.library.as_deref(),
@@ -434,11 +649,104 @@ pub fn project_session_to_target(conn: &Connection, session_id: &str) -> Result<
         )
         .map_err(|e| format!("Échec projection {} : {e}", file.relative_path))?;
     }
-
-    Ok(build_summary(sid, &files, &decisions, now))
+    tx.commit().map_err(|e| e.to_string())
 }
 
-fn build_summary(session_id: i64, files: &[ProjectionFileRow], decisions: &[Decision], now: DateTime<Utc>) -> ProjectionSummary {
+/// Persistance transactionnelle complète (90-100 %) : une transaction SQLite
+/// par lot de `PERSIST_CHUNK` fichiers au lieu d'un commit autocommit par
+/// fichier (v1.2.3). À exécuter sous le verrou DB tenu par l'appelant
+/// (tests inclus) ; la progression est alors émise sous verrou — `lib.rs`
+/// préfère `persist_projection_batch` lot par lot pour ne tenir le verrou
+/// que brièvement et émettre hors verrou.
+#[allow(dead_code)] // Conservée pour les appelants sous verrou tenu et les tests (v1.2.3).
+pub fn persist_projection_decisions(
+    conn: &Connection,
+    files: &[ProjectionFileRow],
+    decisions: &[Decision],
+    session_id: i64,
+    progress: ProjectionProgressCallback<'_>,
+) -> Result<(), String> {
+    let total_files = files.len() as i64;
+    emit_progress(
+        progress,
+        session_id,
+        ProjectionStep::Persisting,
+        90.0,
+        0,
+        total_files,
+    );
+    let mut persisted: i64 = 0;
+    for chunk_start in (0..files.len()).step_by(PERSIST_CHUNK) {
+        let chunk_end = (chunk_start + PERSIST_CHUNK).min(files.len());
+        persist_projection_batch(
+            conn,
+            &files[chunk_start..chunk_end],
+            &decisions[chunk_start..chunk_end],
+        )?;
+        persisted += (chunk_end - chunk_start) as i64;
+        let ratio = if total_files > 0 {
+            persisted as f64 / total_files as f64
+        } else {
+            1.0
+        };
+        emit_progress(
+            progress,
+            session_id,
+            ProjectionStep::Persisting,
+            90.0 + ratio * 10.0,
+            persisted,
+            total_files,
+        );
+    }
+    Ok(())
+}
+
+/// Projette une session vers l'architecture cible SharePoint : pour chaque
+/// fichier, décide site/bibliothèque/chemin/action/motif, dédoublonne les
+/// copies inter-blocs, persiste en base et retourne le résumé agrégé.
+#[allow(dead_code)] // API utilisée par les tests ; la commande Tauri orchestre lib.rs.
+pub fn project_session_to_target(conn: &Connection, session_id: &str) -> Result<ProjectionSummary, String> {
+    project_session_to_target_with_progress(conn, session_id, None)
+}
+
+/// Variante avec callback de progression (v1.2.3) : classification (0-60 %),
+/// dédoublonnage (60-90 %), persistance transactionnelle (90-100 %). Le
+/// verrou DB est tenu par l'appelant pendant toute la durée (tests inclus).
+#[allow(dead_code)] // API utilisée par les tests ; la commande Tauri orchestre lib.rs.
+pub fn project_session_to_target_with_progress(
+    conn: &Connection,
+    session_id: &str,
+    progress: ProjectionProgressCallback<'_>,
+) -> Result<ProjectionSummary, String> {
+    let sid: i64 = session_id.parse().map_err(|_| format!("session_id invalide : {session_id:?}"))?;
+    let now = Utc::now();
+    let input = load_projection_input(conn, sid)?;
+    let decisions = compute_projection_decisions(&input, sid, progress);
+    persist_projection_decisions(conn, &input.files, &decisions, sid, progress)?;
+    emit_progress(
+        progress,
+        sid,
+        ProjectionStep::Done,
+        100.0,
+        input.files.len() as i64,
+        input.files.len() as i64,
+    );
+    Ok(build_summary(sid, &input.files, &decisions, now))
+}
+
+/// Résumé public (v1.2.3) : délègue à `build_summary` avec l'instant courant.
+pub fn build_summary_from(
+    files: &[ProjectionFileRow],
+    decisions: &[Decision],
+    session_id: i64,
+) -> ProjectionSummary {
+    build_summary(session_id, files, decisions, Utc::now())
+}
+
+fn aggregate_summary<I>(session_id: i64, generated_at: DateTime<Utc>, rows: I) -> ProjectionSummary
+where
+    I: IntoIterator<Item = (String, i64, SensitivityLevel, ProjectionAction, String)>,
+{
     let mut by_site: HashMap<String, ProjectionSiteSummary> = HashMap::new();
     let mut total_files: i64 = 0;
     let mut total_bytes: i64 = 0;
@@ -449,39 +757,39 @@ fn build_summary(session_id: i64, files: &[ProjectionFileRow], decisions: &[Deci
     let mut restricted_count: i64 = 0;
     let mut unclassified_count: i64 = 0;
 
-    for (file, decision) in files.iter().zip(decisions.iter()) {
-        let entry = by_site.entry(decision.bucket.clone()).or_insert_with(|| ProjectionSiteSummary {
-            target_site: decision.bucket.clone(),
+    for (relative_path, size_bytes, sensitivity_level, action, bucket) in rows {
+        let entry = by_site.entry(bucket.clone()).or_insert_with(|| ProjectionSiteSummary {
+            target_site: bucket.clone(),
             ..Default::default()
         });
-        match decision.action {
+        match action {
             ProjectionAction::Migrate | ProjectionAction::MigrateRestricted | ProjectionAction::Review => {
                 entry.total_files += 1;
-                entry.total_bytes += file.size_bytes;
-                match detect_source_block(&file.relative_path) {
+                entry.total_bytes += size_bytes;
+                match detect_source_block(&relative_path) {
                     SourceBlock::Work => entry.work_files_count += 1,
                     SourceBlock::Toolbox => entry.toolbox_files_count += 1,
                     SourceBlock::Other => entry.other_files_count += 1,
                 }
                 total_files += 1;
-                total_bytes += file.size_bytes;
+                total_bytes += size_bytes;
             }
             ProjectionAction::Deduplicate => {
                 entry.deduplicated_count += 1;
                 deduplicated_count += 1;
-                deduplicated_bytes += file.size_bytes;
+                deduplicated_bytes += size_bytes;
             }
             ProjectionAction::ArchiveRot => {
                 entry.rot_archived_count += 1;
                 rot_archived_count += 1;
-                rot_bytes += file.size_bytes;
+                rot_bytes += size_bytes;
             }
         }
-        if file.sensitivity_level == SensitivityLevel::Restricted {
+        if sensitivity_level == SensitivityLevel::Restricted {
             entry.restricted_count += 1;
             restricted_count += 1;
         }
-        if decision.action == ProjectionAction::Review {
+        if action == ProjectionAction::Review {
             entry.unclassified_count += 1;
             unclassified_count += 1;
         }
@@ -497,7 +805,7 @@ fn build_summary(session_id: i64, files: &[ProjectionFileRow], decisions: &[Deci
 
     ProjectionSummary {
         session_id,
-        generated_at: now,
+        generated_at,
         sites,
         total_files,
         total_bytes,
@@ -508,6 +816,73 @@ fn build_summary(session_id: i64, files: &[ProjectionFileRow], decisions: &[Deci
         restricted_count,
         unclassified_count,
     }
+}
+
+fn build_summary(session_id: i64, files: &[ProjectionFileRow], decisions: &[Decision], now: DateTime<Utc>) -> ProjectionSummary {
+    let rows = files.iter().zip(decisions.iter()).map(|(file, decision)| {
+        (
+            file.relative_path.clone(),
+            file.size_bytes,
+            file.sensitivity_level,
+            decision.action,
+            decision.bucket.clone(),
+        )
+    });
+    aggregate_summary(session_id, now, rows)
+}
+
+/// V1.2.4 — reconstruit le résumé de projection d'une session à partir des
+/// lignes `projected_*` déjà persistées (sessions calculées avant la v1.2.4,
+/// pour lesquelles aucun snapshot JSON n'existe encore).
+///
+/// Le bucket d'agrégat visible est reconstitué comme au calcul : le site
+/// cible pour `migrate`/`migrate_restricted`/`review`, et `A_CLASSER` pour
+/// `archive_rot` (dont le `projected_site` est NULL). Les lignes sans action
+/// connue sont ignorées. Retourne `Ok(None)` si l'historique de projection
+/// est absent ou vide (session jamais projetée).
+pub fn rebuild_summary_from_db(conn: &Connection, session_id: i64) -> Result<Option<ProjectionSummary>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT relative_path, size_bytes, sensitivity_level, projection_action, projected_site \
+             FROM scanned_files WHERE session_id = ?1 AND projection_action IS NOT NULL ORDER BY id",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(rusqlite::params![session_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2).unwrap_or_else(|_| "internal".to_string()),
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut projected: Vec<(String, i64, SensitivityLevel, ProjectionAction, String)> = Vec::new();
+    for row in rows {
+        let (relative_path, size_bytes, level_str, action_str, projected_site) =
+            row.map_err(|e| e.to_string())?;
+        let Some(action) = ProjectionAction::from_str(&action_str) else {
+            continue; // Action historique inconnue : ligne ignorée.
+        };
+        let bucket = match action {
+            ProjectionAction::ArchiveRot => UNCLASSIFIED_BUCKET.to_string(),
+            _ => projected_site.unwrap_or_else(|| UNCLASSIFIED_BUCKET.to_string()),
+        };
+        let level = match level_str.as_str() {
+            "public" => SensitivityLevel::Public,
+            "confidential" => SensitivityLevel::Confidential,
+            "restricted" => SensitivityLevel::Restricted,
+            _ => SensitivityLevel::Internal,
+        };
+        projected.push((relative_path, size_bytes, level, action, bucket));
+    }
+    if projected.is_empty() {
+        return Ok(None);
+    }
+    // Horodatage du calcul d'origine inconnu pour ces sessions : on conserve
+    // l'instant courant (le résumé est intégralement reconstruit).
+    Ok(Some(aggregate_summary(session_id, Utc::now(), projected)))
 }
 
 /// Sérialise les lignes du plan de migration cible en CSV (UTF-8 + BOM,
@@ -663,6 +1038,102 @@ mod tests {
             assert_eq!(action.as_deref(), Some("archive_rot"), "pour {rel}");
         }
         assert_eq!(summary.rot_archived_count, 3);
+    }
+
+    #[test]
+    fn projection_rejouable_consecutive() {
+        let (_tmp, conn, sid) = test_conn();
+        insert_file(&conn, sid, "01_Dossiers_de_travail/Urbanisme/PLUi.pdf", 3000, 20, SensitivityLevel::Internal);
+        insert_file(&conn, sid, "02_Boite_a_outils/Urbanisme/Gabarit.docx", 1500, 20, SensitivityLevel::Internal);
+        let first = project_session_to_target(&conn, &sid.to_string()).unwrap();
+        let snap = |conn: &Connection| {
+            let mut stmt = conn.prepare("SELECT relative_path, projected_site, projection_action FROM scanned_files ORDER BY id").unwrap();
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?))).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+        };
+        let before = snap(&conn);
+        let second = project_session_to_target(&conn, &sid.to_string()).unwrap();
+        assert_eq!(before, snap(&conn));
+        assert_eq!(first.total_files, second.total_files);
+        assert_eq!(first.deduplicated_count, second.deduplicated_count);
+        assert_eq!(first.rot_archived_count, second.rot_archived_count);
+    }
+
+    #[test]
+    fn persistance_transactionnelle_et_progress() {
+        let (_tmp, conn, sid) = test_conn();
+        let total = PERSIST_CHUNK + 1;
+        for i in 0..total {
+            insert_file(&conn, sid, &format!("01_Dossiers_de_travail/Divers/Fichier_{i:04}.dat"), 1000 + i as i64, 10, SensitivityLevel::Internal);
+        }
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<ProjectionProgress>::new()));
+        let sink = std::sync::Arc::clone(&events);
+        let cb = move |p: ProjectionProgress| sink.lock().unwrap().push(p);
+        let cb_ref: &(dyn Fn(ProjectionProgress) + Send + Sync) = &cb;
+        let summary = project_session_to_target_with_progress(&conn, &sid.to_string(), Some(cb_ref)).unwrap();
+        assert_eq!(summary.total_files + summary.deduplicated_count + summary.rot_archived_count, total as i64);
+        let persisted: i64 = conn.query_row("SELECT COUNT(*) FROM scanned_files WHERE projection_action IS NOT NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(persisted, total as i64);
+        let ev = events.lock().unwrap();
+        assert!(ev.windows(2).all(|w| w[1].percent >= w[0].percent), "pourcentages monotones");
+        let persisting: Vec<_> = ev.iter().filter(|e| e.step == ProjectionStep::Persisting).collect();
+        assert!(!persisting.is_empty() && persisting.iter().all(|e| (90.0..=100.0).contains(&e.percent)));
+        assert!(persisting.windows(2).all(|w| w[1].files_processed >= w[0].files_processed));
+        assert_eq!(persisting.last().unwrap().files_processed, total as i64);
+        let last = ev.last().unwrap();
+        assert_eq!(last.step, ProjectionStep::Done);
+        assert_eq!(last.percent, 100.0);
+        assert!(last.finished);
+    }
+
+    #[test]
+    fn rebuild_summary_reconstruit_sessions_legacy() {
+        let (_tmp, conn, sid) = test_conn();
+        assert!(rebuild_summary_from_db(&conn, sid).unwrap().is_none());
+        let now = Utc::now().to_rfc3339();
+        for (rel, size, level, action, site) in [
+            ("01_Dossiers_de_travail/Urbanisme/PLUi.pdf", 3000, "internal", "migrate", Some("SITE-URBANISME")),
+            ("02_Boite_a_outils/Technique/agent.pdf", 800, "restricted", "migrate_restricted", Some("SITE-RH")),
+            ("01_Dossiers_de_travail/Divers/ancien.bin", 700, "internal", "archive_rot", None),
+            ("01_Dossiers_de_travail/Inconnu/x.bin", 100, "internal", "action_inconnue", Some("SITE-DIRECTION")),
+        ] {
+            conn.execute(
+                "INSERT INTO scanned_files (session_id, relative_path, name, size_bytes, created_at, modified_at, sensitivity_level, projection_action, projected_site) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8)",
+                rusqlite::params![sid, rel, rel.rsplit('/').next().unwrap(), size, now, level, action, site],
+            ).unwrap();
+        }
+        let summary = rebuild_summary_from_db(&conn, sid).unwrap().unwrap();
+        assert_eq!(summary.session_id, sid);
+        assert_eq!(summary.total_files, 2);
+        assert_eq!(summary.total_bytes, 3800);
+        assert_eq!(summary.rot_archived_count, 1);
+        assert_eq!(summary.rot_bytes, 700);
+        assert_eq!(summary.restricted_count, 1);
+        assert!(summary.sites.iter().any(|s| s.target_site == "SITE-URBANISME" && s.total_files == 1));
+        assert!(summary.sites.iter().any(|s| s.target_site == "SITE-RH" && s.total_files == 1 && s.restricted_count == 1));
+        assert!(summary.sites.iter().any(|s| s.target_site == UNCLASSIFIED_BUCKET && s.rot_archived_count == 1));
+    }
+
+    #[test]
+    fn deduplication_sans_lecture_disque_si_candidat_unique() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_tmp, conn, sid) = {
+            let tmp = NamedTempFile::new().unwrap();
+            let conn = db::init_db(tmp.path().to_str().unwrap()).unwrap();
+            let sid = db::create_session(&conn, "Projection", dir.path().to_str().unwrap()).unwrap();
+            (tmp, conn, sid)
+        };
+        for (block, name) in [("01_Dossiers_de_travail", "Contenu_A.pdf"), ("02_Boite_a_outils", "Contenu_B.pdf")] {
+            let sub = dir.path().join(block).join("Urbanisme");
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join(name), b"same-content").unwrap();
+            insert_file(&conn, sid, &format!("{block}/Urbanisme/{name}"), 12, 10, SensitivityLevel::Internal);
+        }
+        let summary = project_session_to_target(&conn, &sid.to_string()).unwrap();
+        assert_eq!(summary.deduplicated_count, 0);
+        for rel in ["01_Dossiers_de_travail/Urbanisme/Contenu_A.pdf", "02_Boite_a_outils/Urbanisme/Contenu_B.pdf"] {
+            let (_site, action, _) = projection_of(&conn, rel);
+            assert_eq!(action.as_deref(), Some("migrate"), "pour {rel}");
+        }
     }
 }
 

@@ -119,6 +119,7 @@
     "selectSession": "Select a session from the history.",
     "loading": "Running organizational analysis…",
     "empty": "No diagnostics generated for this session yet.",
+    "generatedAt": "Computed on {{date}}",
     "kpiUsefulTitle": "Useful volume to migrate",
     "kpiUsefulSub": "of {{total}} gross ({{files}} files)",
     "kpiRotTitle": "Recoverable ROT",
@@ -179,7 +180,7 @@
   },
   "releaseNotes": {
     "button": "Release notes",
-    "title": "Release notes — NexusMigrate v1.2.2",
+    "title": "Release notes — NexusMigrate v1.2.4",
     "loading": "Loading release notes…",
     "close": "Close"
   },
@@ -191,6 +192,15 @@
     "recommendations": "Generating recommendations…",
     "done": "Analysis complete",
     "filesProcessed": "{{processed}} / {{total}} files processed"
+  },
+  "projectionProgress": {
+    "title": "Target projection running",
+    "classifying": "Classifying with the pole matrix…",
+    "deduplicating": "Cross-block deduplication (SHA-256 of candidates)…",
+    "persisting": "Writing the migration plan…",
+    "done": "Projection complete",
+    "filesProcessed": "{{processed}} / {{total}} files processed",
+    "matrixHint": "The pole matrix stays editable while the projection runs; changes apply on the next projection run."
   },
   "orgCharts": {
     "volumeDistribution": "Volume breakdown",
@@ -226,6 +236,7 @@
     "running": "Projection running…",
     "selectSession": "Select a session from the history.",
     "empty": "No projection computed for this session yet.",
+    "generatedAt": "Computed on {{date}}",
     "configureToggle": "Configure the pole matrix",
     "configureHint": "Semicolon-separated keywords (case- and accent-insensitive). \"{sub_pole}\" = sub-pole inferred from the source path.",
     "ruleName": "Name",

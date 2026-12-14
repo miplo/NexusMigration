@@ -1,114 +1,107 @@
-﻿# NexusMigration — v1.2.2
+# NexusMigration — v1.2.4
 
-**NexusMigration** (par SYNÍR Studio) est une application bureautique Windows
-(Tauri v2 · Rust · React 19 · TypeScript) dédiée à l'**audit de partages de
-fichiers SMB** et à la **préparation de la migration vers Microsoft
-SharePoint Online**, selon la philosophie « Audit avant Transfert » du cahier
-des charges (`CDC.md`) : aucun fichier n'est poussé vers SharePoint sans
-avoir été préalablement analysé, vérifié contre les contraintes techniques
-de Microsoft 365 et corrigé/validé via une étape de pré-contrôle.
+**NexusMigration** (by SYNÍR Studio) is a Windows desktop application
+(Tauri v2 · Rust · React 19 · TypeScript) dedicated to **auditing SMB file
+shares** and **preparing migration to Microsoft SharePoint Online**, following
+the "Audit before Transfer" philosophy of the spec (`CDC.md`): no file is
+pushed to SharePoint without having been analysed first, verified against
+Microsoft 365 technical constraints, and corrected/validated via a
+pre-check stage.
 
-> La v1.0.0 livre le périmètre **scan SMB/local → audit SharePoint →
-> simulation de renommage (Dry-Run) → application sécurisée → export CSV**.
-> Le transfert effectif vers SharePoint (Entra ID / Microsoft Graph, lots
-> ultérieurs du CDC) n'est volontairement **pas** inclus dans cette version.
+> v1.0.0 delivers the scope **SMB/local scan → SharePoint audit → rename
+> simulation (Dry-Run) → secure application → CSV export**. The actual
+> transfer to SharePoint (Entra ID / Microsoft Graph, later spec batches) is
+> voluntarily **not** included in this version.
 
-## Fonctionnalités livrées (v1.1.0)
+## Delivered features
 
-- **DLP / RGPD 100 % local** (`dlp_scanner.rs`, dépendance `regex = "1"`) —
-  classification de chaque fichier pendant le scan, sans aucun appel réseau :
-  `relative_path` + échantillon de 64 Ko pour les textes légers
-  (`.txt/.csv/.md/.xml/.json/.log` ≤ 512 Ko). Niveaux
-  `public/internal/confidential/restricted` (priorité au plus haut).
-  *Restricted* : NIR français et mots-clés santé/social (arrêt maladie, RQTH…).
-  *Confidential* : IBAN `FR76…`, BIC/bancaire, RH/paie (bulletin de paie,
-  salaire, contrat de travail…). En base : `sensitivity_level` +
-  `sensitivity_reasons` (catégories `;`, jamais la valeur brute), badge
-  rouge/ambre et compteur dans l'UI, colonnes dans le CSV d'audit.
+- **DLP / GDPR 100% local** (`dlp_scanner.rs`, dependency `regex = "1"`) —
+  classification of each file during the scan, with no network call:
+  `relative_path` + 64 KB sample for light texts
+  (`.txt/.csv/.md/.xml/.json/.log` ≤ 512 KB). Levels
+  `public/internal/confidential/restricted` (highest priority wins).
+  *Restricted*: French NIR (social security number) and health/social keywords (sick leave, RQTH…).
+  *Confidential*: IBAN `FR76…`, BIC/banking, HR/payroll (payslip,
+  salary, employment contract…). In the database: `sensitivity_level` +
+  `sensitivity_reasons` (categories separated by `;`, never the raw value), red/amber
+  badge and counter in the UI, columns in the audit CSV.
 
-- **Scan SMB / local** — parcours récursif haute performance d'un chemin UNC
-  (`\\serveur\partage\dossier`) ou d'un dossier local, avec exclusions par
-  motifs (`~$*`, `Thumbs.db`, `.DS_Store`, `*.tmp`), suivi en temps réel
-  (fichiers, dossiers, volume, erreurs, anomalies) et annulation propre.
-  Les fichiers et leurs anomalies sont persistés en SQLite par lots
-  transactionnels.
-- **Audit SharePoint par segment** — chaque élément est contrôlé segment par
-  segment (dossiers + fichier) selon les règles officielles SharePoint Online
-  modernes :
-  - **9 caractères interdits bloquants** : `" * : < > ? / \ |` (sévérité
-    `Error`, statut `invalid_chars`) ;
-  - **`&`, `#`, `%`, `{`, `}` autorisés nativement** : conservés tels quels,
-    sans erreur (ex. `Marché & Contrat_2026.pdf` passe l'audit avec
-    **0 anomalie**) ;
-  - **caractères de contrôle interdits** : détectés indépendamment de la
-    configuration et signalés au format `U+XXXX` (sévérité `Error`, statut
-    `invalid_chars`) ;
-  - **espaces/points en début ou fin de segment** : signalés en `Warning`
-    (`leading_spaces`, `trailing_spaces`, `trailing_dots`), statut
-    `NameCorrected` (`name_fixed`) — corrigibles par le remediator, jamais
-    bloquants à eux seuls ;
-  - **noms réservés étendus** : `CON`, `PRN`, `AUX`, `NUL`, `COM0..9`,
-    `LPT0..9` — y compris sur le radical avant extension (ex. `CON.txt`) —,
-    `_vti_`, `desktop.ini`, `forms` (comparaison insensible à la casse,
-    statut `reserved_name`) ;
-  - **longueur du chemin relatif projeté > 400 caractères**
+- **SMB / local scan** — high-performance recursive traversal of a UNC path
+  (`\\serveur\partage\dossier`) or a local folder, with pattern-based
+  exclusions (`~$*`, `Thumbs.db`, `.DS_Store`, `*.tmp`), real-time tracking
+  (files, folders, volume, errors, anomalies) and clean cancellation.
+  Files and their anomalies are persisted to SQLite in transactional batches.
+- **SharePoint audit per segment** — each item is checked segment by
+  segment (folders + file) against the official modern SharePoint Online rules:
+  - **9 blocking forbidden characters** : `" * : < > ? / \ |` (sévérité
+    `Error` severity, `invalid_chars` status);
+  - **`&`, `#`, `%`, `{`, `}` natively allowed**: kept as-is, without error
+    (e.g. `Marché & Contrat_2026.pdf` passes the audit with **0 anomalies**);
+  - **forbidden control characters**: detected regardless of configuration
+    and reported as `U+XXXX` (`Error` severity, `invalid_chars` status);
+  - **spaces/dots at segment start/end**: reported as `Warning`
+    (`leading_spaces`, `trailing_spaces`, `trailing_dots`), status
+    `NameCorrected` (`name_fixed`) — correctable by the remediator, never
+    blocking on their own;
+  - **extended reserved names**: `CON`, `PRN`, `AUX`, `NUL`, `COM0..9`,
+    `LPT0..9` — including the stem before the extension (e.g. `CON.txt`) —,
+    `_vti_`, `desktop.ini`, `forms` (case-insensitive comparison,
+    `reserved_name` status);
+  - **projected relative path length > 400 characters**
     (`path_too_long`).
-  Statuts : `ready`, `name_fixed`, `path_too_long`, `blocked`, `excluded`,
+  Statuses: `ready`, `name_fixed`, `path_too_long`, `blocked`, `excluded`,
   `empty_file`, `reserved_name`, `invalid_chars`, `max_size_exceeded`.
-- **Simulation de renommage avec résolution de collisions (Dry-Run)** —
-  nettoyage automatique : les 9 caractères interdits SharePoint Online et les
-  caractères de contrôle sont remplacés par `_` (`&`, `#`, `%`, `{`, `}` sont
-  conservés), espaces et points de début/fin de segment supprimés, noms
-  réservés préfixés par `_`, troncature
-  intelligente à 400 caractères préservant l'extension, et suffixes
-  `_1`, `_2`, … en cas de collision (comparaison insensible à la casse).
-  Règles littérales `RenameRule` appliquées dans l'ordre `priority, id`
-  (les règles regex sont ignorées faute de dépendance `regex` en v1).
-- **Application sécurisée des corrections** — deux modes, toujours après
-  confirmation explicite dans l'interface :
-  - **Copie assainie** vers un répertoire cible, sous le chemin proposé ;
-  - **Renommage sur place** sous le chemin proposé.
+- **Rename simulation with collision resolution (Dry-Run)** — automatic
+  cleanup: the 9 forbidden SharePoint Online characters and control
+  characters are replaced by `_` (`&`, `#`, `%`, `{`, `}` are kept),
+  leading/trailing spaces and dots are trimmed, reserved names are prefixed
+  with `_`, smart truncation to 400 characters preserving the extension, and
+  `_1`, `_2`, … suffixes on collision (case-insensitive comparison). Literal
+  `RenameRule` rules applied in `priority, id` order (regex rules are ignored
+  for lack of a `regex` dependency in v1).
+- **Secure application of corrections** — two modes, always after explicit
+  confirmation in the interface:
+  - **Sanitised copy** to a target directory, under the proposed path;
+  - **In-place rename** under the proposed path.
 
-  Aucun écrasement silencieux : une destination déjà existante (ou déjà
-  planifiée dans le lot) est refusée sur le champ, les sources absentes et
-  les traversées de répertoire (`..`) sont rejetées, et chaque tentative —
-  succès comme échec — est **journalisée en base** (`remediation_log`) avec
-  un bilan par fichier (appliquées / ignorées / échouées) affiché à
-  l'utilisateur. Une erreur sur un fichier n'interrompt jamais le lot.
-- **Export CSV du rapport d'audit et du plan de remédiation** — commande
-  `export_audit_csv(session_id, output_path)`, colonnes
+  No silent overwrite: an existing destination (or one already planned in
+  the batch) is rejected immediately, missing sources and directory
+  traversals (`..`) are rejected, and every attempt — success or failure —
+  is **logged in the database** (`remediation_log`) with a per-file report
+  (applied / skipped / failed) shown to the user. An error on one file never
+  interrupts the batch.
+- **CSV export of the audit report and remediation plan** — command
+  `export_audit_csv(session_id, output_path)`, columns
   `relative_path,proposed_path,audit_status,issue_type,severity,message`,
-  **UTF-8 avec BOM** (compatibilité Excel) et échappement RFC 4180 des
-  champs (virgules, guillemets, sauts de ligne).
+  **UTF-8 with BOM** (Excel compatibility) and RFC 4180 field escaping
+  (commas, quotes, line breaks).
 
 ## Interface
 
-- Bilingue **FR / EN** via `i18next` (`src/locales/fr.json`, `en.json`),
-  français par défaut, aucun texte figé en dur dans les composants.
-- **Ergonomie UI (v1.1.1)** — fenêtre ouverte **maximisée par défaut**
-  (`maximized: true` dans `tauri.conf.json`) ; **pagination indépendante** sur
-  le tableau d'audit et le tableau DLP (50 / 100 / 250 / 500 lignes par page,
-  100 par défaut, page et taille propres à chaque tableau) ; chemins longs
-  **tronqués au milieu à 75 caractères** (`truncateMiddle`, chemin complet au
-  survol via l'attribut `title`) avec **retour à la ligne doux `break-words`**
-  sur les cellules concernées.
-- Sections : source SMB/local + suivi du scan, historique des sessions
-  (SQLite), anomalies d'audit, simulation des corrections, export CSV et
-  application des corrections avec modale de confirmation et bilan
-  d'exécution détaillé.
+- Bilingual **FR / EN** via `i18next` (`src/locales/fr.json`, `en.json`),
+  French by default, no hard-coded strings in components.
+- **UI ergonomics (v1.1.1)** — window opened **maximised by default**
+  (`maximized: true` in `tauri.conf.json`); **independent pagination** on
+  the audit table and DLP table (50 / 100 / 250 / 500 rows per page, 100 by
+  default, per-table page and size); long paths **middle-truncated to 75
+  characters** (`truncateMiddle`, full path on hover via the `title`
+  attribute) with soft wrapping (`break-words`) on affected cells.
+- Sections: SMB/local source + scan tracking, session history (SQLite),
+  audit anomalies, correction simulation, CSV export and correction
+  application with confirmation modal and detailed execution report.
 
-## Installation & développement
+## Installation & development
 
-Prérequis : Node.js, Rust (MSVC), WebView2 (Windows 10/11).
+Prerequisites: Node.js, Rust (MSVC), WebView2 (Windows 10/11).
 
 ```bash
 npm install
-npm run tauri dev      # application desktop en développement
-npm run build          # build frontend (typecheck + Vite)
-npm run tauri build    # exécutable / installeur NSIS Windows
+npm run tauri dev      # desktop application in development
+npm run build          # frontend build (typecheck + Vite)
+npm run tauri build    # Windows executable / NSIS installer
 ```
 
-Contrôles qualité (CDC §5) :
+Quality gates (spec §5):
 
 ```bash
 npm run build
@@ -116,167 +109,205 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
-Base locale : fichier SQLite `nexus_migrate.db` créé dans le répertoire de
-données de l'application (`app_data_dir`), tables `sessions`,
-`scanned_files`, `audit_issues`, `rename_rules`, `sharepoint_mappings`,
-`remediation_log`.
+Local database: SQLite file `nexus_migrate.db` created in the application
+data directory (`app_data_dir`), tables `sessions`, `scanned_files`,
+`audit_issues`, `rename_rules`, `sharepoint_mappings`, `remediation_log`,
+`classification_rules`, `session_reports`.
 
-## Notes de version
+## Release notes
 
-### v1.2.2 — Pré-analyse dossiers, arrêt immédiat, verrou unique & 3 onglets
+### v1.2.4 — Per-session report persistence & reload (all 3 tabs)
 
-- **Pré-analyse de structure (dossiers uniquement)** — nouveau bouton
-  « Pré-analyse de structure (Dossiers) » à côté du lancement du scan
-  (`structure_prescan.rs`, sans création de session en base) : parcours des
-  seuls répertoires et synthèse immédiate (total des dossiers, dormants
-  ≥ 5 ans sans modification, anciens ≥ 3 ans, arborescences profondes
-  `depth ≥ 5`, dossiers fourre-tout sur le nom de base — Divers, Vrac,
-  À trier, Nouveau dossier, Sauvegarde, Archives, Old — et doublons
-  potentiels par nom plié casse/accents, racine incluse à profondeur 0).
-  Dates de modification réelles (`modified_at`) et nombre de sous-dossiers
-  directs (`direct_dir_count`). Tests unitaires dédiés.
-- **Arrêt immédiat du scan en cours** — le bouton « Annuler » du formulaire
-  de lancement disparaît ; un bouton rouge « Stop — Arrêter le scan en
-  cours » apparaît dans « Suivi du scan » pendant le scan SMB **et** pendant
-  la pré-analyse (annulation coopérative vérifiée à chaque entrée, flag
-  partagé `cancel_scan` / commande `cancel_active_scan`). L'historique des
-  sessions antérieures reste intact après un arrêt.
-- **Verrou d'exécution unique des opérations lourdes** — garde RAII
-  (`OperationGuard`) côté backend : une seule opération lourde à la fois
-  (scan SMB, pré-analyse, diagnostic ROT, projection cible, application des
-  corrections), libérée sur toutes les sorties (succès, erreur, annulation).
-  État remonté au frontend par polling `is_any_task_running` (1 s) :
-  boutons de lancement désactivés pendant une opération, et **corbeille
-  désactivée** pour les sessions actives (`scanning` / `auditing` /
-  `migrating`), avec protection backend équivalente dans `delete_session`
-  (statuts `running` / `in_progress` / `scanning` / `auditing` /
-  `remediating`).
-- **Navigation en 3 onglets** — « Anomalies d'audit » / « Diagnostic &
-  Préconisations » (ROT) / « Architecture cible SharePoint » (projection,
-  matrice de classification éditable et export CSV cible, introduits en
-  v1.2.1 puis séparés de l'onglet diagnostic).
-- **Bandeau figé (sticky) corrigé** — replié via le chevron, le titre,
-  le sélecteur FR/EN et le bouton « ? » Notes de version restent toujours
-  visibles ; seul le contenu extensible (navigation, lancement, suivi) se
-  masque.
-- **Version portée à `1.2.2`** (`package.json`, `src-tauri/Cargo.toml`,
-  `src-tauri/tauri.conf.json`) ; traductions FR/EN complétées
+- **Reports now survive reopening** — the organizational diagnosis
+  (`OrgDiagnosticReport`) and the target-projection summary
+  (`ProjectionSummary`) were previously kept only in frontend memory, so their
+  tabs emptied on restart or session reselect while "Audit anomalies"
+  (SQLite-persisted) survived. Both snapshots are now stored per session in
+  the new `session_reports` table (JSON + computation timestamp, cascade
+  delete) and reloaded without any recomputation via `get_org_report` /
+  `get_projection_summary` on session selection, start of scan and session
+  deletion reset.
+- **Legacy projection rebuild** — sessions projected before v1.2.4 (only
+  `projected_*` rows in DB) get their summary rebuilt from those rows on first
+  load, then cached as a snapshot. `archive_rot` rows rebuild into the
+  `A_CLASSER` bucket; unknown historical actions are ignored.
+- **Calculation timestamps shown** — both panels display the persisted
+  `generated_at` ("Computed on …", FR/EN) so a reloaded report is never
+  mistaken for a fresh computation.
+- **No cross-session leak** — the projection summary is now cleared together
+  with the diagnosis on session change/deletion, with an anti-race guard so a
+  late response from a previous session can never overwrite the current one.
+- **Version bumped to `1.2.4`** (`package.json`, `src-tauri/Cargo.toml`,
+  `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`); FR/EN locales completed
+  (`org.generatedAt`, `projection.generatedAt`).
+
+### v1.2.3 — Projection freeze fix, animated progress, editable pole matrix
+
+- **Freeze on second projection run fixed** — the DB lock is no longer held
+  during the whole computation: `run_target_projection` now loads the input
+  under a brief lock, computes classification and deduplication **outside**
+  any lock, then persists in 500-file transactional batches, each under a
+  brief lock. The organisational diagnosis received the same treatment
+  (`load_org_input` / `analyze_org_input`).
+- **Visible progress during projection** — new `projection-progress` events
+  relayed from the backend (mpsc channel + forwarder thread) drive a spinner,
+  a step label (classifying / deduplicating / persisting / done), an animated
+  bar and a file counter in the SharePoint target panel, following the same
+  pattern as the organisational diagnosis. Progress is monotonic and reaches
+  `done` only on success.
+- **Pole matrix editable during computation** — matrix controls are no longer
+  disabled while a projection runs; changes made mid-run are applied on the
+  next projection run (the projection input is loaded once at start).
+- **Faster, lighter deduplication** — two-pass grouping by `(size, folded
+  name)`: SHA-256 is streamed in 64 KB chunks and computed only for
+  multi-occurrence candidates up to 100 MB; unique candidates never touch
+  the disk. Persistence uses one SQLite transaction per 500-file batch
+  instead of one autocommit per file.
+- **Version bumped to `1.2.3`** (`package.json`, `src-tauri/Cargo.toml`,
+  `src-tauri/tauri.conf.json`); FR/EN locales completed (`projectionProgress.*`).
+
+### v1.2.2 — Folder pre-scan, immediate stop, single lock & 3 tabs
+
+- **Structure pre-scan (folders only)** — new "Structure pre-scan (Folders)"
+  button next to scan launch (`structure_prescan.rs`, no session created in
+  the database): directory-only traversal and immediate summary (total
+  folders, dormant ≥ 5 years unmodified, old ≥ 3 years, deep trees
+  `depth ≥ 5`, catchall folders by base name — Divers, Vrac, À trier,
+  Nouveau dossier, Sauvegarde, Archives, Old — and potential duplicates by
+  case/accent-folded name, root included at depth 0). Real modification
+  dates (`modified_at`) and direct subfolder count (`direct_dir_count`).
+  Dedicated unit tests.
+- **Immediate stop of a running scan** — the "Cancel" button in the launch
+  form is gone; a red "Stop — Stop the running scan" button appears in
+  "Scan tracking" during the SMB scan **and** during the pre-scan
+  (cooperative cancellation checked at every entry, shared `cancel_scan`
+  flag / `cancel_active_scan` command). Previous session history remains
+  intact after a stop.
+- **Single lock for heavy operations** — RAII guard (`OperationGuard`) on
+  the backend: only one heavy operation at a time (SMB scan, pre-scan, ROT
+  diagnosis, target projection, correction application), released on every
+  exit path (success, error, cancellation). State reported to the frontend
+  by polling `is_any_task_running` (1 s): launch buttons disabled during an
+  operation, and **trash disabled** for active sessions (`scanning` /
+  `auditing` / `migrating`), with equivalent backend protection in
+  `delete_session` (statuses `running` / `in_progress` / `scanning` /
+  `auditing` / `remediating`).
+- **3-tab navigation** — "Audit anomalies" / "Diagnosis & Recommendations"
+  (ROT) / "SharePoint target architecture" (projection, editable
+  classification matrix and target CSV export, introduced in v1.2.1 then
+  split from the diagnosis tab).
+- **Sticky header fixed** — collapsed via the chevron, the title, the FR/EN
+  selector and the "?" Release notes button always remain visible; only the
+  collapsible content (navigation, launch, tracking) hides.
+- **Version bumped to `1.2.2`** (`package.json`, `src-tauri/Cargo.toml`,
+  `src-tauri/tauri.conf.json`); FR/EN translations completed
   (`prescan.*`, `scan.stop`, `tabs.projection`, `sessions.deleteActive`).
 
-### v1.2.0 — Résilience, ergonomie, pédagogie & visualisations
+### v1.2.0 — Resilience, ergonomics, guidance & visualisations
 
-- **Résilience au démarrage** — routine transactionnelle
-  `recover_interrupted_sessions` exécutée dans le `setup` Tauri : les
-  sessions restées bloquées sur un statut d'exécution (`running`,
-  `in_progress`, `scanning`, `auditing`, `migrating`, `remediating`) —
-  coupure réseau, fermeture brutale ou plantage — sont **intégralement
-  purgées** (`remediation_log`, `audit_issues`, `scanned_files`, puis
-  `sessions`) pour garantir une base SQLite saine, sans données partielles.
-  La récupération est journalisée et signalée au frontend via
-  `get_recovery_info` (bandeau dismissible). Tests unitaires dédiés
-  (suppression d'une session `running`, conservation des sessions terminées,
-  idempotence).
-- **Suppression d'une session depuis l'Historique** — commande IPC
-  `delete_session(session_id)` en cascade transactionnelle, bouton corbeille
-  par ligne avec confirmation, rafraîchissement automatique et
-  réinitialisation de la sélection si la session supprimée était active.
-- **En-tête figé (« Figer les volets »)** — bandeau supérieur
-  `sticky top-0 z-30 bg-white/95 backdrop-blur` regroupant titre, sélecteur
-  **FR / EN**, bouton **`?` Notes de version**, bloc de lancement et
-  « Suivi du scan » ; le contenu situé en dessous (Historique, audit,
-  remédiation, diagnostic) défile proprement sous cette zone. Commande
-  `get_release_notes()` lisant le présent `README.md` embarqué via
-  `include_str!` ; la modale affiche les notes de version de façon structurée.
-- **Deux pages distinctes par onglets pleine page** —
-  « Audit de conformité & Remédiation » (anomalies SharePoint, fichiers
-  sensibles DLP, simulation Dry-Run, export CSV, application des corrections)
-  et « Diagnostic & Préconisations » (KPIs ROT, profondeur, dossiers
-  fourre-tout, branches racines, recommandations).
-- **Indicateur d'activité temps réel de l'analyse organisationnelle** —
-  événements Tauri `org-analysis-progress` émis depuis `org_analyzer.rs`
-  (étape courante : métriques ROT, vérification SHA-256 des doublons,
-  profondeur, préconisations ; pourcentage et compteur de fichiers) ;
-  barre de progression animée + spinner + libellé dynamique côté frontend.
-- **Bulles d'aide pédagogiques généralisées** — composant réutilisable
-  `HelpTooltip` (infobulle clampée dans le viewport) et textes FR/EN sur :
-  ROT (Redundant / Obsolete / Trivial et volume récupérable), sensibilité
-  `R` / `C` (Restreint NIR/santé, Confidentiel IBAN/paie/RH), volume utile
-  vs volume brut, profondeur d'arborescence (≥ 5 niveaux), dossiers
-  fourre-tout, statuts d'audit SharePoint (`Ready`, `NameCorrected`,
-  `PathTooLong`, `Blocked`) et modes de remédiation (copie assainie vs
-  renommage sur place).
-- **Visualisations « Diagnostic » enrichies** (CSS pur, sans dépendance) :
-  jauge empilée du volume (utile / doublons / obsolètes > 5 ans / triviaux),
-  graphique horizontal des Top 10 branches racines (volume en Go, code
-  couleur selon présence de données sensibles R/C) et répartition de la
-  sensibilité RGPD Public / Interne / Confidentiel / Restreint (fichiers et
-  %). Le rapport expose désormais `public_files` / `internal_files`.
-- **Version portée à `1.2.0`** (`package.json`, `src-tauri/Cargo.toml`,
+- **Startup resilience** — transactional `recover_interrupted_sessions`
+  routine run in the Tauri `setup`: sessions stuck on a running status
+  (`running`, `in_progress`, `scanning`, `auditing`, `migrating`,
+  `remediating`) — network outage, abrupt shutdown or crash — are **fully
+  purged** (`remediation_log`, `audit_issues`, `scanned_files`, then
+  `sessions`) to guarantee a healthy SQLite database with no partial data.
+  Recovery is logged and reported to the frontend via `get_recovery_info`
+  (dismissible banner). Dedicated unit tests (deletion of a `running`
+  session, finished sessions kept, idempotence).
+- **Session deletion from History** — transactional cascading IPC command
+  `delete_session(session_id)`, per-row trash button with confirmation,
+  automatic refresh and selection reset if the deleted session was active.
+- **Sticky header** — top banner `sticky top-0 z-30 bg-white/95 backdrop-blur`
+  grouping the title, **FR / EN** selector, **`?` Release notes** button,
+  launch block and "Scan tracking"; content below (History, audit,
+  remediation, diagnosis) scrolls cleanly underneath. Command
+  `get_release_notes()` reading this `README.md` embedded via `include_str!`;
+  the modal displays the release notes in a structured way.
+- **Two distinct full-page tabs** — "Compliance audit & Remediation"
+  (SharePoint anomalies, sensitive DLP files, Dry-Run simulation, CSV export,
+  correction application) and "Diagnosis & Recommendations" (ROT KPIs, depth,
+  catchall folders, root branches, recommendations).
+- **Real-time activity indicator for the organisational analysis** — Tauri
+  `org-analysis-progress` events emitted from `org_analyzer.rs` (current step:
+  ROT metrics, SHA-256 duplicate verification, depth, recommendations;
+  percentage and file counter); animated progress bar + spinner + dynamic
+  label on the frontend.
+- **Generalised educational help tooltips** — reusable `HelpTooltip`
+  component (tooltip clamped to the viewport) and FR/EN texts on: ROT
+  (Redundant / Obsolete / Trivial and recoverable volume), sensitivity
+  `R` / `C` (Restricted NIR/health, Confidential IBAN/payroll/HR), useful vs
+  raw volume, tree depth (≥ 5 levels), catchall folders, SharePoint audit
+  statuses (`Ready`, `NameCorrected`, `PathTooLong`, `Blocked`) and
+  remediation modes (sanitised copy vs in-place rename).
+- **Enriched "Diagnosis" visualisations** (pure CSS, no dependency): stacked
+  volume gauge (useful / duplicates / obsolete > 5 years / trivial),
+  horizontal chart of the Top 10 root branches (volume in GB, colour code by
+  presence of R/C sensitive data) and GDPR sensitivity breakdown Public /
+  Internal / Confidential / Restricted (files and %). The report now exposes
+  `public_files` / `internal_files`.
+- **Version bumped to `1.2.0`** (`package.json`, `src-tauri/Cargo.toml`,
   `src-tauri/tauri.conf.json`).
-- **Validation** : `cargo clippy --manifest-path src-tauri/Cargo.toml
-  --all-targets -- -D warnings`, `cargo test` (**44 tests** passants) et
+- **Validation**: `cargo clippy --manifest-path src-tauri/Cargo.toml
+  --all-targets -- -D warnings`, `cargo test` (**44 tests** passing) and
   `npm run build`.
 
-### v1.1.1 — Alignement strict SharePoint Online & ergonomie UI
+### v1.1.1 — Strict SharePoint Online alignment & UI ergonomics
 
-- **Alignement strict des règles SharePoint Online modernes** sur la liste
-  officielle Microsoft : seuls les 9 caractères `" * : < > ? / \ |` sont
-  bloquants ; `&`, `#`, `%`, `{`, `}` sont autorisés nativement et conservés
-  par le remediator. Détection des caractères de contrôle (`U+XXXX`), des
-  espaces/points en début ou fin de segment (`Warning` / `NameCorrected`) et
-  des noms réservés étendus (`COM0`/`LPT0` inclus, radical avant extension
-  pris en compte).
-- **Ergonomie UI** : fenêtre maximisée par défaut, pagination indépendante des
-  tableaux d'audit et DLP (50 / 100 / 250 / 500 lignes par page), troncature
-  lisible des chemins à 75 caractères (`break-words`, chemin complet au
-  survol).
-- **Validation** : `cargo clippy --all-targets -- -D warnings` sans alerte et
-  **35 tests unitaires passants** (`cargo test`), dont
-  `Marché & Contrat_2026.pdf` accepté sans erreur et le blocage de
+- **Strict alignment of modern SharePoint Online rules** with the official
+  Microsoft list: only the 9 characters `" * : < > ? / \ |` are blocking;
+  `&`, `#`, `%`, `{`, `}` are natively allowed and kept by the remediator.
+  Detection of control characters (`U+XXXX`), leading/trailing spaces/dots
+  (`Warning` / `NameCorrected`) and extended reserved names (`COM0`/`LPT0`
+  included, stem before extension taken into account).
+- **UI ergonomics**: window maximised by default, independent pagination on
+  the audit and DLP tables (50 / 100 / 250 / 500 rows per page), readable
+  75-character path truncation (`break-words`, full path on hover).
+- **Validation**: `cargo clippy --all-targets -- -D warnings` with no
+  warnings and **35 passing unit tests** (`cargo test`), including
+  `Marché & Contrat_2026.pdf` accepted without error and blocking of
   `*`, `:`, `<`, `>`, `?`, `|`, `"`.
 
-### v1.1.0 (DLP/RGPD local)
+### v1.1.0 (local DLP/GDPR)
 
-- Nouveau module `dlp_scanner` hors-ligne (NIR + santé = `restricted` ;
-  IBAN/BIC + RH/paie = `confidential`), 8 tests unitaires.
-- Colonnes `sensitivity_level`/`sensitivity_reasons` sur `scanned_files`
-  (migration `ALTER TABLE` sûre), helper `update_file_sensitivity`,
-  commande `list_sensitive_files`, champs remontés dans anomalies et CSV.
-- UI : badge de sensibilité (rouge/ambre), compteur « fichiers sensibles »,
-  section DLP par session ; traductions FR/EN.
-- Version portée à **`1.1.0`** (`package.json`, `Cargo.toml`, `tauri.conf.json`).
+- New offline `dlp_scanner` module (NIR + health = `restricted`;
+  IBAN/BIC + HR/payroll = `confidential`), 8 unit tests.
+- `sensitivity_level`/`sensitivity_reasons` columns on `scanned_files`
+  (safe `ALTER TABLE` migration), `update_file_sensitivity` helper,
+  `list_sensitive_files` command, fields surfaced in anomalies and CSV.
+- UI: sensitivity badge (red/amber), "sensitive files" counter, per-session
+  DLP section; FR/EN translations.
+- Version bumped to **`1.1.0`** (`package.json`, `Cargo.toml`, `tauri.conf.json`).
 
-### v1.0.0 (Lot 3 — finalisation)
+### v1.0.0 (Batch 3 — finalisation)
 
-- Export CSV du rapport d'audit/plan de remédiation
+- CSV export of the audit report / remediation plan
   (`export_audit_csv`, UTF-8+BOM, Excel).
-- Exécution sécurisée des renommages/copies conformes
-  (`apply_remediation`, modes copie / renommage sur place, journalisation
-  `remediation_log`, gestion d'erreur par fichier, anti-écrasement).
-- Actions « Exporter en CSV » et « Appliquer les corrections » (confirmation
-  explicite + bilan) dans l'interface, traduites FR/EN.
-- Tests unitaires : export CSV (BOM, en-tête, échappement, erreurs de
-  session/écriture) et application copie/renommage sur répertoires
-  temporaires (anti-écrasement, erreur par fichier, journal).
-- Version du projet portée à **`1.0.0`** (`package.json`,
+- Secure execution of compliant renames/copies (`apply_remediation`,
+  copy / in-place rename modes, `remediation_log` logging, per-file error
+  handling, anti-overwrite).
+- "Export to CSV" and "Apply corrections" actions (explicit confirmation +
+  report) in the interface, translated FR/EN.
+- Unit tests: CSV export (BOM, header, escaping, session/write errors) and
+  copy/rename application on temporary directories (anti-overwrite, per-file
+  error, log).
+- Project version bumped to **`1.0.0`** (`package.json`,
   `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`).
 
-### Périmètre antérieur repris en v1.0.0
+### Earlier scope carried over into v1.0.0
 
-- **Lot 1** — socle Tauri v2, UI bilingue, scanner SMB, audit SharePoint par
-  segment, persistance SQLite, commandes IPC de scan/session/anomalies.
-- **Lot 2** — moteur de remédiation et simulation Dry-Run
-  (`preview_remediation`) : sanitisation, troncature 400 caractères,
-  résolution de collisions.
+- **Batch 1** — Tauri v2 foundation, bilingual UI, SMB scanner, per-segment
+  SharePoint audit, SQLite persistence, scan/session/anomaly IPC commands.
+- **Batch 2** — remediation engine and Dry-Run simulation
+  (`preview_remediation`): sanitisation, 400-character truncation, collision
+  resolution.
 
-## Limites connues (v1.0.0)
+## Known limitations (v1.0.0)
 
-- Pas encore de transfert SharePoint (Entra ID / Graph API) : l'application
-  prépare et assainit les fichiers localement pour une migration ultérieure.
-- Les règles regex `RenameRule` sont ignorées (seules les règles littérales
-  sont appliquées) ; l'écran de mapping Source → SharePoint reste à venir.
-- L'assainissement d'un segment ne remplace pas les caractères `?` / `\` au
-  niveau du système de fichiers Windows (impossibles à créer sur disque) :
-  ils sont traités comme séparateurs/interdits par l'audit et reconstruits
-  par segments lors de l'exécution.
-## Interface
+- No SharePoint transfer yet (Entra ID / Graph API): the application
+  prepares and sanitises files locally for a later migration.
+- Regex `RenameRule` rules are ignored (only literal rules are applied);
+  the Source → SharePoint mapping screen is still to come.
+- Segment sanitisation does not replace the `?` / `\` characters at the
+  Windows filesystem level (impossible to create on disk): they are treated
+  as separators/forbidden by the audit and rebuilt segment by segment at
+  execution time.

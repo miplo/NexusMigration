@@ -329,6 +329,18 @@ export interface ProjectionSummary {
   unclassified_count: number;
 }
 
+/** Payload `projection-progress` (Rust `ProjectionProgressPayload`, v1.2.3). */
+export type ProjectionStep = "classifying" | "deduplicating" | "persisting" | "done";
+
+export interface ProjectionProgressPayload {
+  session_id: number;
+  step: ProjectionStep;
+  percent: number;
+  files_processed: number;
+  total_files: number;
+  finished: boolean;
+}
+
 /** V1.2.2 — `PrescanEntry` (Rust `structure_prescan::PrescanEntry`). */
 export interface PrescanEntry {
   rel_path: string;

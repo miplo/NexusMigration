@@ -5,7 +5,6 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_OBSOLETE_DAYS: i64 = 1825;
@@ -205,6 +204,7 @@ fn is_catchall_segment(seg: &str) -> bool {
     WORDS.iter().any(|w| lc == *w) || lc.starts_with("copie de")
 }
 // SHA-256 pur Rust (pas de d�pendance sha2 dans le projet).
+#[allow(dead_code)] // Vecteur de test connu ; le streaming disque utilise `Sha256State`.
 pub(crate) fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
     let mut h: [u32; 8] = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
@@ -237,10 +237,127 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
     h.iter().map(|x| format!("{x:08x}")).collect()
 }
 pub(crate) fn hash_file(path: &Path) -> Option<String> {
+    // V1.2.3 — lecture en flux par blocs de 64 Ko au lieu de charger tout le
+    // fichier en mémoire. SHA-256 est incrémental : on absorbe chaque bloc
+    // sans copier l'intégralité du fichier (les fichiers jusqu'à 100 Mo
+    // étaient auparavant intégralement matérialisés en RAM pour chaque hash).
+    use std::io::Read as _;
     let mut f = std::fs::File::open(path).ok()?;
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf).ok()?;
-    Some(sha256_hex(&buf))
+    let mut state = Sha256State::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        state.update(&buf[..n]);
+    }
+    Some(state.finish_hex())
+}
+
+/// État SHA-256 incrémental (v1.2.3) : même algorithme que `sha256_hex`,
+/// mais alimenté par blocs successifs sans matérialiser tout le fichier.
+struct Sha256State {
+    h: [u32; 8],
+    buffer: Vec<u8>,
+    total_len: u64,
+}
+
+impl Sha256State {
+    fn new() -> Self {
+        Self {
+            h: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19],
+            buffer: Vec::with_capacity(128),
+            total_len: 0,
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if !self.buffer.is_empty() {
+            let need = 64 - self.buffer.len();
+            let take = need.min(data.len());
+            self.buffer.extend_from_slice(&data[..take]);
+            data = &data[take..];
+            if self.buffer.len() == 64 {
+                let block = std::mem::take(&mut self.buffer);
+                self.compress(&block);
+            }
+        }
+        while data.len() >= 64 {
+            self.compress(&data[..64]);
+            data = &data[64..];
+        }
+        self.buffer.extend_from_slice(data);
+    }
+
+    fn finish_hex(mut self) -> String {
+        let bitlen = self.total_len.wrapping_mul(8);
+        // Padding SHA-256 : 0x80, zéros jusqu'à 56 mod 64, puis longueur (BE).
+        // `update` absorbe les blocs complets ; il reste < 64 octets en tampon.
+        self.buffer.push(0x80);
+        while self.buffer.len() % 64 != 56 {
+            self.buffer.push(0);
+        }
+        self.buffer.extend_from_slice(&bitlen.to_be_bytes());
+        debug_assert_eq!(self.buffer.len() % 64, 0);
+        // Indexé (et non `chunks()` sur `self.buffer`) : `compress` mute
+        // `self.h` pendant l'itération des blocs de padding.
+        let mut offset = 0;
+        while offset < self.buffer.len() {
+            let end = (offset + 64).min(self.buffer.len());
+            let block: Vec<u8> = self.buffer[offset..end].to_vec();
+            self.compress(&block);
+            offset += 64;
+        }
+        self.h.iter().map(|x| format!("{x:08x}")).collect()
+    }
+
+    fn compress(&mut self, chunk: &[u8]) {
+        const K: [u32; 64] = [0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (self.h[0], self.h[1], self.h[2], self.h[3], self.h[4], self.h[5], self.h[6], self.h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        self.h[0] = self.h[0].wrapping_add(a);
+        self.h[1] = self.h[1].wrapping_add(b);
+        self.h[2] = self.h[2].wrapping_add(c);
+        self.h[3] = self.h[3].wrapping_add(d);
+        self.h[4] = self.h[4].wrapping_add(e);
+        self.h[5] = self.h[5].wrapping_add(f);
+        self.h[6] = self.h[6].wrapping_add(g);
+        self.h[7] = self.h[7].wrapping_add(hh);
+    }
 }
 
 struct FileRow { relative_path: String, name: String, size_bytes: i64, modified_at: DateTime<Utc>, sensitivity_level: String }
@@ -269,11 +386,44 @@ fn session_source(conn: &Connection, sid: i64) -> Result<String, String> {
         .map_err(|_| format!("Session introuvable : {sid}"))
 }
 
-pub fn analyze_session_organization(conn: &Connection, session_id: &str, progress: &std::sync::mpsc::SyncSender<OrgAnalysisProgress>) -> Result<OrgDiagnosticReport, String> {
-    let sid: i64 = session_id.parse().map_err(|_| format!("session_id invalide : {session_id:?}"))?;
+/// V1.2.3 — vue chargée pour le diagnostic organisationnel : `source_path`
+/// + lignes de fichiers, lues sous verrou DB bref par l'appelant.
+///
+/// Le calcul (métriques ROT + lectures disque SHA-256) s'exécute ensuite
+/// **hors verrou DB** via `analyze_org_input`, de sorte que l'UI (et
+/// notamment l'édition de la matrice des pôles) ne soit jamais bloquée
+/// pendant l'analyse — même correctif de gel que pour la projection cible.
+pub struct OrgAnalysisInput {
+    pub source_path: String,
+    rows: Vec<FileRow>,
+}
+
+/// Lecture des données du diagnostic (session + lignes) : à exécuter sous
+/// le verrou DB par l'appelant, brièvement.
+pub fn load_org_input(conn: &Connection, sid: i64) -> Result<OrgAnalysisInput, String> {
     let source_path = session_source(conn, sid)?;
     let rows = load_rows(conn, sid)?;
-    analyze_rows(sid, &source_path, &rows, DEFAULT_OBSOLETE_DAYS, Utc::now(), Some(&move |p| { let _ = progress.send(p); }))
+    Ok(OrgAnalysisInput { source_path, rows })
+}
+
+/// Calcul du diagnostic à partir des données déjà chargées : aucun accès DB
+/// (seules les lectures disque SHA-256 des candidats doublons subsistent).
+pub fn analyze_org_input(
+    input: &OrgAnalysisInput,
+    sid: i64,
+    progress: &std::sync::mpsc::SyncSender<OrgAnalysisProgress>,
+) -> Result<OrgDiagnosticReport, String> {
+    analyze_rows(sid, &input.source_path, &input.rows, DEFAULT_OBSOLETE_DAYS, Utc::now(), Some(&move |p| { let _ = progress.send(p); }))
+}
+
+/// Compatibilité : charge (sous le verrou tenu par l'appelant) puis calcule.
+/// `lib.rs` préfère `load_org_input` + `analyze_org_input` pour ne tenir le
+/// verrou DB que pendant la lecture initiale.
+#[allow(dead_code)] // Wrapper de compatibilité (tests) : `lib.rs` utilise load/analyze séparés.
+pub fn analyze_session_organization(conn: &Connection, session_id: &str, progress: &std::sync::mpsc::SyncSender<OrgAnalysisProgress>) -> Result<OrgDiagnosticReport, String> {
+    let sid: i64 = session_id.parse().map_err(|_| format!("session_id invalide : {session_id:?}"))?;
+    let input = load_org_input(conn, sid)?;
+    analyze_org_input(&input, sid, progress)
 }
 
 fn analyze_rows(sid: i64, source_path: &str, rows: &[FileRow], threshold_days: i64, now: DateTime<Utc>, progress: OrgProgressCallback<'_>) -> Result<OrgDiagnosticReport, String> {
