@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import HelpTooltip from "./components/HelpTooltip";
+import { exportNodesToLandscapePdf } from "./utils/pdfReport";
 import type {
   ApplyRemediationReport,
   AuditIssue,
@@ -296,6 +297,10 @@ function App() {
   const [prescanResults, setPrescanResults] = useState<PrescanResults | null>(null);
   const [prescanLoading, setPrescanLoading] = useState(false);
   const [prescanDone, setPrescanDone] = useState<string | null>(null);
+  // V1.2.7 — export PDF paysage fidèle de la page active (capture DOM réelle).
+  const [pdfGeneratingView, setPdfGeneratingView] = useState<string | null>(null);
+  const [pdfFeedback, setPdfFeedback] = useState<string | null>(null);
+  const [pdfError, setPdfError] = useState<string | null>(null);
   // V1.2.1 — chevron de glissement : replier le bandeau figé vers le haut
   // pour dégager l'espace vertical (glisser = basculer, voir handleStickyDrag).
   const [headerCollapsed, setHeaderCollapsed] = useState(false);
@@ -382,6 +387,34 @@ function App() {
     }
   }, []);
 
+  // V1.2.7 — rechargement de la pré-analyse persistée (table `prescan_reports`),
+  // au même titre que le diagnostic et la projection (v1.2.4) : à la sélection
+  // d'une session, la pré-analyse liée à cette session est restaurée ; sans
+  // lien explicite, on retombe sur la dernière pré-analyse globale calculée.
+  // Sans recalcul : la pré-analyse n'est relancée que sur action explicite.
+  // Garde anti-course : résultat appliqué seulement si la sélection courante
+  // est toujours celle demandée au moment de la réponse.
+  const loadPrescanReport = useCallback(async (sessionId: number | null) => {
+    try {
+      const forSession =
+        sessionId === null
+          ? null
+          : await invoke<PrescanResults | null>("get_prescan_for_session", {
+              sessionId: String(sessionId),
+            });
+      if (selectedSessionIdRef.current !== sessionId) return;
+      if (forSession) {
+        setPrescanResults(forSession);
+        return;
+      }
+      const latest = await invoke<PrescanResults | null>("get_latest_prescan");
+      if (selectedSessionIdRef.current !== sessionId) return;
+      setPrescanResults(latest);
+    } catch {
+      /* backend indisponible / aucun snapshot : la pré-analyse reste en mémoire */
+    }
+  }, []);
+
   const loadProjectionSummary = useCallback(async (sessionId: number) => {
     try {
       const data = await invoke<ProjectionSummary | null>("get_projection_summary", {
@@ -400,6 +433,9 @@ function App() {
 
   useEffect(() => {
     void loadSessions();
+    // V1.2.7 — restauration de la dernière pré-analyse persistée (page
+    // d'accueil) au démarrage, comme les autres rapports (aucun recalcul).
+    void loadPrescanReport(null);
     // Résilience v1.2.0 : informe l'utilisateur si des sessions interrompues
     // ont été nettoyées au démarrage (backend `setup` + `get_recovery_info`).
     invoke<RecoveryInfo>("get_recovery_info")
@@ -409,7 +445,7 @@ function App() {
       .catch(() => {
         /* ancienne base / backend sans la commande : silencieux */
       });
-  }, [loadSessions]);
+  }, [loadSessions, loadPrescanReport]);
 
   // Indicateur d'activité temps réel de l'analyse organisationnelle (v1.2.0) :
   // événements `org-analysis-progress` émis depuis `org_analyzer.rs` (relais
@@ -558,6 +594,8 @@ function App() {
       void loadSensitiveFiles(sessionId);
       void loadOrgReport(sessionId);
       void loadProjectionSummary(sessionId);
+      // V1.2.7 — restauration de la pré-analyse persistée de la session.
+      void loadPrescanReport(sessionId);
       // V1.2.5 — après un scan réussi, bascule automatiquement sur la page
       // Audit de la nouvelle session (les onglets sont déverrouillés dès que
       // `selectedSessionId` est positionné ci-dessus).
@@ -624,6 +662,8 @@ function App() {
     void loadSensitiveFiles(sessionId);
     void loadOrgReport(sessionId);
     void loadProjectionSummary(sessionId);
+    // V1.2.7 — restauration de la pré-analyse persistée de la session.
+    void loadPrescanReport(sessionId);
   }
 
   /** Suppression d'une session (v1.2.0) : cascade backend transactionnelle,
@@ -646,6 +686,9 @@ function App() {
         // V1.2.4 — le résumé de projection de la session supprimée doit
         // disparaître avec elle (ainsi que son snapshot en base).
         setProjection(null);
+        // V1.2.7 — de même pour la pré-analyse liée à cette session.
+        setPrescanResults(null);
+        setPrescanDone(null);
         setApplyReport(null);
       }
       await loadSessions();
@@ -880,6 +923,28 @@ function App() {
     }
   }
 
+  async function handleExportPdf(view: "history" | "audit" | "org" | "projection") {
+    if (pdfGeneratingView) return;
+    const nodes = Array.from(document.querySelectorAll<HTMLElement>(`[data-pdf-root="${view}"]`));
+    if (nodes.length === 0) { setPdfError(t("pdf.error")); return; }
+    setPdfGeneratingView(view); setPdfFeedback(null); setPdfError(null);
+    try {
+      await exportNodesToLandscapePdf(nodes, {
+        title: t(`pdf.${view}Title`),
+        fileName: `nexusmigration-${view}`,
+        footerText: t("pdf.appVersion"),
+        pageLabel: t("pdf.page"),
+        generatedAtLabel: t("pdf.generatedAt"),
+      });
+      setPdfFeedback(t("pdf.done"));
+    } catch { setPdfError(t("pdf.error")); }
+    finally { setPdfGeneratingView(null); }
+  }
+
+  const pdfButton = (view: "history" | "audit" | "org" | "projection") => (
+    <button type="button" data-pdf-exclude onClick={() => void handleExportPdf(view)} disabled={pdfGeneratingView !== null} className="rounded-lg border border-neutral-300 bg-white px-4 py-1.5 text-sm font-medium hover:bg-neutral-100 disabled:cursor-not-allowed disabled:opacity-50">{pdfGeneratingView === view ? t("pdf.generating") : t("pdf.button")}</button>
+  );
+
   const progressStatusKey =
     scanState === "running"
       ? "progress.running"
@@ -981,6 +1046,13 @@ function App() {
             <button type="button" onClick={() => setActiveView("org")} disabled={selectedSessionId === null} title={selectedSessionId === null ? t("tabs.selectSessionFirst") : undefined} aria-pressed={activeView === "org"} className={`rounded-lg px-3 py-1.5 text-sm font-medium disabled:cursor-not-allowed disabled:opacity-50 ${activeView === "org" ? "bg-emerald-200 text-emerald-950 ring-1 ring-emerald-300" : "border border-emerald-200 bg-emerald-50 text-emerald-900 hover:bg-emerald-100"}`}>{t("tabs.org")}</button>
             <button type="button" onClick={() => setActiveView("projection")} disabled={selectedSessionId === null} title={selectedSessionId === null ? t("tabs.selectSessionFirst") : undefined} aria-pressed={activeView === "projection"} className={`rounded-lg px-3 py-1.5 text-sm font-medium disabled:cursor-not-allowed disabled:opacity-50 ${activeView === "projection" ? "bg-violet-200 text-violet-950 ring-1 ring-violet-300" : "border border-violet-200 bg-violet-50 text-violet-900 hover:bg-violet-100"}`}>{t("tabs.projection")}</button>
           </nav>
+          {pdfGeneratingView ? (
+            <p className="rounded-lg bg-neutral-50 px-3 py-2 text-sm text-neutral-700" role="status">{t("pdf.generating")}</p>
+          ) : pdfFeedback ? (
+            <p className="rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-700">{pdfFeedback}</p>
+          ) : pdfError ? (
+            <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{pdfError}</p>
+          ) : null}
         {showRecoveryBanner ? (
           <p className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-900" role="status">
             <span><strong>{t("recovery.title")} :</strong> {t("recovery.message", { count: recoveryInfo?.recovered_count ?? 0 })}</span>
@@ -991,7 +1063,7 @@ function App() {
             seul le bandeau rétractable (ci-dessus) est commun à toutes les pages. */}
         {activeView === "history" ? (
         <>
-        <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
+        <section data-pdf-root="history" className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -1033,7 +1105,7 @@ function App() {
             <p className="mt-3 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>
           ) : null}
         </section>
-        <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
+        <section data-pdf-root="history" className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
           <h2 className="text-base font-semibold">{t("progress.title")}</h2>
           <p className="mt-1 text-sm text-neutral-500">{t(progressStatusKey)}</p>
           <dl className="mt-4 grid grid-cols-2 gap-3 text-sm md:grid-cols-6">
@@ -1113,17 +1185,20 @@ function App() {
           Audit & Remédiation ou page Diagnostic selon l'onglet actif. */}
       {activeView === "history" ? (
       <div className="w-full space-y-6 px-6 py-6">
-        <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
+        <section data-pdf-root="history" className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
           <div className="flex items-center justify-between">
             <h2 className="text-base font-semibold text-neutral-900">{t("sessions.title")}</h2>
-            <button
-              type="button"
-              onClick={() => void loadSessions()}
-              disabled={loadingSessions}
-              className="rounded-lg border border-neutral-300 px-3 py-1.5 text-sm hover:bg-neutral-100 disabled:opacity-50"
-            >
-              {t("sessions.refresh")}
-            </button>
+            <div className="flex flex-wrap gap-2">
+              {pdfButton("history")}
+              <button
+                type="button"
+                onClick={() => void loadSessions()}
+                disabled={loadingSessions}
+                className="rounded-lg border border-neutral-300 px-3 py-1.5 text-sm hover:bg-neutral-100 disabled:opacity-50"
+              >
+                {t("sessions.refresh")}
+              </button>
+            </div>
           </div>
           {loadingSessions ? (
             <p className="mt-3 text-sm text-neutral-500">{t("common.loading")}</p>
@@ -1192,10 +1267,10 @@ function App() {
       {/* V1.2.5 — contenu défilant des autres pages (Audit / Diagnostic /
           Architecture) : chacune ne rend que son propre panneau. */}
       <div className="w-full space-y-6 px-6 py-6">
-        {activeView === "history" ? <PrescanPanel t={t} results={prescanResults} loading={prescanLoading} doneMessage={prescanDone} /> : null}
+        {activeView === "history" ? <PrescanPanel t={t} results={prescanResults} loading={prescanLoading} doneMessage={prescanDone} pdfButton={pdfButton("history")} /> : null}
         {activeView === "audit" ? (
         <>
-        <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
+        <section data-pdf-root="audit" className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
           <div className="flex items-center justify-between">
             <h2 className="flex items-center gap-2 text-base font-semibold text-neutral-900">{t("audit.title")} <HelpTooltip text={t("help.auditStatuses")} /></h2>
             <div className="flex flex-wrap gap-2">
@@ -1218,6 +1293,7 @@ function App() {
               >
                 {t("audit.exportCsv")}
               </button>
+              {pdfButton("audit")}
               {/* V1.2.6 — bouton laissé apparent mais désactivé en
                   permanence : l'application des corrections est suspendue
                   (backend et modale de confirmation conservés intacts,
@@ -1377,7 +1453,7 @@ function App() {
             </>
           )}
         </section>
-        <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
+        <section data-pdf-root="audit" className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
           <h2 className="flex items-center gap-2 text-base font-semibold text-neutral-900">{t("dlp.title")} <HelpTooltip text={t("help.sensitivityRC")} /></h2>
           <p className="mt-1 text-sm text-neutral-500">{t("dlp.count", { count: sensitiveFiles.length })} · {t("dlp.note")}</p>
           {selectedSessionId === null ? (
@@ -1431,7 +1507,7 @@ function App() {
 
       {activeView === "org" ? (
         <div className="w-full px-6 pb-6">
-          <OrgDiagnosticPanel t={t} selectedSessionId={selectedSessionId} orgReport={orgReport} orgLoading={orgLoading} orgProgress={orgProgress} orgExportPath={orgExportPath} setOrgExportPath={setOrgExportPath} orgExportSuccess={orgExportSuccess} onAnalyze={() => void handleAnalyzeOrganization()} onExport={handleExportOrg} disabled={isAnyTaskRunning || prescanLoading} />
+          <OrgDiagnosticPanel t={t} selectedSessionId={selectedSessionId} orgReport={orgReport} orgLoading={orgLoading} orgProgress={orgProgress} orgExportPath={orgExportPath} setOrgExportPath={setOrgExportPath} orgExportSuccess={orgExportSuccess} onAnalyze={() => void handleAnalyzeOrganization()} onExport={handleExportOrg} disabled={isAnyTaskRunning || prescanLoading} pdfButton={pdfButton("org")} />
         </div>
       ) : null}
       {activeView === "projection" ? (
@@ -1454,6 +1530,7 @@ function App() {
             projectionExportSuccess={projectionExportSuccess}
             onExport={() => void handleExportProjectionCsv()}
             disabled={isAnyTaskRunning || prescanLoading}
+            pdfButton={pdfButton("projection")}
           />
         </div>
       ) : null}
@@ -1596,15 +1673,17 @@ interface OrgDiagnosticPanelProps {
   onExport: () => void;
   /** V1.2.2 — verrou d'opération unique : désactive le lancement du diagnostic. */
   disabled?: boolean;
+  /** V1.2.7 — bouton d'export PDF paysage de la page. */
+  pdfButton?: ReactNode;
 }
 
-function OrgDiagnosticPanel({ t, selectedSessionId, orgReport, orgLoading, orgProgress, orgExportPath, setOrgExportPath, orgExportSuccess, onAnalyze, onExport, disabled }: OrgDiagnosticPanelProps) {
-  if (selectedSessionId === null) return <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm"><h2 className="text-base font-semibold text-neutral-900">{t("org.title")}</h2><p className="mt-3 text-sm text-neutral-500">{t("org.selectSession")}</p></section>;
+function OrgDiagnosticPanel({ t, selectedSessionId, orgReport, orgLoading, orgProgress, orgExportPath, setOrgExportPath, orgExportSuccess, onAnalyze, onExport, disabled, pdfButton }: OrgDiagnosticPanelProps) {
+  if (selectedSessionId === null) return <section data-pdf-root="org" className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm"><h2 className="text-base font-semibold text-neutral-900">{t("org.title")}</h2><p className="mt-3 text-sm text-neutral-500">{t("org.selectSession")}</p></section>;
   return (
-    <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
+    <section data-pdf-root="org" className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div><h2 className="text-base font-semibold text-neutral-900">{t("org.title")}</h2><p className="mt-1 text-sm text-neutral-500">{t("org.subtitle")}</p></div>
-        <button type="button" onClick={onAnalyze} disabled={orgLoading || disabled} className="rounded-lg bg-emerald-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-emerald-700 disabled:opacity-50">{t("org.analyze")}</button>
+        <div className="flex flex-wrap gap-2">{pdfButton}<button type="button" onClick={onAnalyze} disabled={orgLoading || disabled} className="rounded-lg bg-emerald-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-emerald-700 disabled:opacity-50">{t("org.analyze")}</button></div>
       </div>
       {orgLoading ? (
         <div className="mt-4 rounded-lg border border-neutral-200 bg-neutral-50 p-4" role="status" aria-live="polite">
@@ -1686,11 +1765,13 @@ interface PrescanPanelProps {
   results: PrescanResults | null;
   loading: boolean;
   doneMessage: string | null;
+  /** V1.2.7 — bouton d'export PDF paysage de la page Historique. */
+  pdfButton?: ReactNode;
 }
 
 const PRESCAN_PREVIEW_LIMIT = 10;
 
-function PrescanPanel({ t, results, loading, doneMessage }: PrescanPanelProps) {
+function PrescanPanel({ t, results, loading, doneMessage, pdfButton }: PrescanPanelProps) {
   const pathLabel = (relPath: string) => (relPath === "" ? t("prescan.root") : relPath);
   const entryRow = (entry: PrescanEntry) => (
     <tr key={entry.rel_path || entry.modified_at || ""} className="border-b border-neutral-100 align-top">
@@ -1722,9 +1803,14 @@ function PrescanPanel({ t, results, loading, doneMessage }: PrescanPanelProps) {
       </div>
     );
   return (
-    <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
-      <h2 className="text-base font-semibold text-neutral-900">{t("prescan.title")}</h2>
-      <p className="mt-1 text-sm text-neutral-500">{t("prescan.subtitle")}</p>
+    <section data-pdf-root="history" className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div>
+          <h2 className="text-base font-semibold text-neutral-900">{t("prescan.title")}</h2>
+          <p className="mt-1 text-sm text-neutral-500">{t("prescan.subtitle")}</p>
+        </div>
+        {results ? pdfButton : null}
+      </div>
       {loading ? (
         <p className="mt-3 flex items-center gap-3 text-sm text-neutral-600" role="status" aria-live="polite">
           <span className="inline-block h-5 w-5 animate-spin rounded-full border-2 border-neutral-300 border-t-neutral-900" aria-hidden="true" />
@@ -1957,6 +2043,8 @@ interface TargetProjectionPanelProps {
    * lancement, l'entrée de projection étant chargée une fois au départ.
    */
   disabled?: boolean;
+  /** V1.2.7 — bouton d'export PDF paysage de la page Architecture. */
+  pdfButton?: ReactNode;
 }
 
 const PROJECTION_SITES = [
@@ -1987,7 +2075,7 @@ function TargetProjectionPanel(props: TargetProjectionPanelProps) {
 
   if (selectedSessionId === null) {
     return (
-      <section className="mt-4 rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
+      <section data-pdf-root="projection" className="mt-4 rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
         <h2 className="text-base font-semibold text-neutral-900">{t("projection.title")}</h2>
         <p className="mt-3 text-sm text-neutral-500">{t("projection.selectSession")}</p>
       </section>
@@ -1995,20 +2083,20 @@ function TargetProjectionPanel(props: TargetProjectionPanelProps) {
   }
 
   return (
-    <section className="mt-4 rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
+    <section data-pdf-root="projection" className="mt-4 rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h2 className="text-base font-semibold text-neutral-900">{t("projection.title")}</h2>
           <p className="mt-1 max-w-3xl text-sm text-neutral-500">{t("projection.subtitle")}</p>
         </div>
-        <button
+        <div className="flex flex-wrap gap-2">{props.pdfButton}<button
           type="button"
           onClick={props.onRun}
           disabled={props.projectionLoading || props.disabled}
           className="rounded-lg bg-violet-600 px-4 py-2 text-sm font-medium text-white hover:bg-violet-700 disabled:cursor-not-allowed disabled:opacity-50"
         >
           {props.projectionLoading ? t("projection.running") : t("projection.run")}
-        </button>
+        </button></div>
       </div>
 
       {/* V1.2.3 — indicateur d'activité temps réel de la projection : spinner,
@@ -2044,7 +2132,7 @@ function TargetProjectionPanel(props: TargetProjectionPanelProps) {
 
 
       {props.rulesOpen ? (
-        <div className="mt-3 rounded-lg border border-neutral-200 bg-neutral-50 p-3">
+        <div data-pdf-exclude className="mt-3 rounded-lg border border-neutral-200 bg-neutral-50 p-3">
           <p className="text-xs text-neutral-500">{t("projection.configureHint")}</p>
           {/* V1.2.3 — la matrice reste éditable pendant le calcul de la
               projection (backend sans verrou DB prolongé) ; les changements

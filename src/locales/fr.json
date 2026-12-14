@@ -183,7 +183,7 @@
   },
   "releaseNotes": {
     "button": "Notes de version",
-    "title": "Notes de version — NexusMigrate v1.2.6",
+    "title": "Notes de version — NexusMigrate v1.2.7",
     "loading": "Chargement des notes de version…",
     "close": "Fermer"
   },
@@ -308,7 +308,21 @@
     "paths": "Chemins concernés",
     "andMore": "+ {{count}} autres",
     "root": "(racine)",
-    "done": "Pré-analyse terminée : {{count}} dossiers visités."
+    "done": "Pré-analyse terminée : {{count}} dossiers visités.",
+    "persisted": "Pré-analyse restaurée depuis la dernière session ({{count}} dossiers visités)."
+  },
+  "pdf": {
+    "button": "Rapport PDF (paysage)",
+    "generating": "Génération du rapport PDF…",
+    "done": "Rapport PDF généré.",
+    "error": "Échec de la génération du rapport PDF.",
+    "page": "Page",
+    "generatedAt": "Généré le",
+    "appVersion": "NexusMigration v1.2.7 — Rapport paysage A4",
+    "historyTitle": "Historique",
+    "auditTitle": "Audit",
+    "orgTitle": "Diagnostic & Préconisations",
+    "projectionTitle": "Architecture cible SharePoint"
   },
   "pagination": {
     "rowsPerPage": "Lignes par page",

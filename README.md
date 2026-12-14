@@ -1,4 +1,4 @@
-# NexusMigration — v1.2.6
+# NexusMigration — v1.2.7
 
 **NexusMigration** (by SYNÍR Studio) is a Windows desktop application
 (Tauri v2 · Rust · React 19 · TypeScript) dedicated to **auditing SMB file
@@ -106,7 +106,9 @@ pre-check stage.
   Diagnostics water green, Architecture lavender violet) behind
   **white/grey content blocks**; the tab buttons and primary actions keep
   their matching accent colour. In the Audit page the **"Apply fixes"
-  button stays visible but disabled** (v1.2.6).
+  button stays visible but disabled** (v1.2.6). Since v1.2.7 each page can
+  be exported as a **faithful landscape A4 PDF report** (`pdf.*` button) and
+  the home-page **pre-scan result survives restarts** like the other pages.
 
 ## Installation & development
 
@@ -130,9 +132,31 @@ cargo test --manifest-path src-tauri/Cargo.toml
 Local database: SQLite file `nexus_migrate.db` created in the application
 data directory (`app_data_dir`), tables `sessions`, `scanned_files`,
 `audit_issues`, `rename_rules`, `sharepoint_mappings`, `remediation_log`,
-`classification_rules`, `session_reports`.
+`classification_rules`, `session_reports`, `prescan_reports`.
 
 ## Release notes
+
+### v1.2.7 — Persisted home-page pre-scan & faithful landscape PDF exports
+
+- **Home-page pre-scan now persistent** — the folder-structure pre-scan
+  results (previously memory-only) are stored in the new `prescan_reports`
+  table (JSON snapshot, cascade-deleted with their session) and restored
+  without recomputation: the latest pre-scan at startup, and the one linked
+  to the selected session afterwards (a pre-scan is linked to a session when
+  its `source_path` matches; otherwise it stays global and is used as
+  fallback). New commands `get_latest_prescan` /
+  `get_prescan_for_session`.
+- **Faithful landscape PDF export per page** — a "PDF report (landscape)"
+  button on each of the 4 pages (History, Audit, Diagnostics,
+  Architecture) captures the *visible* content exactly as displayed
+  (`html-to-image`, pixelRatio 2, interactive controls excluded) and
+  paginates it into a landscape A4 `jsPDF` document with header
+  (translated title + generation date), footer (app version) and page
+  numbers; tall blocks are sliced vertically across pages. New dependencies
+  `jspdf` / `html-to-image`.
+- **Version bumped to `1.2.7`** (`package.json`, `package-lock.json`,
+  `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`);
+  FR/EN locales completed (`prescan.persisted`, `pdf.*`, release-notes titles).
 
 ### v1.2.6 — "Apply fixes" disabled & pastel page backgrounds
 

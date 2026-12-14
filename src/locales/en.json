@@ -183,7 +183,7 @@
   },
   "releaseNotes": {
     "button": "Release notes",
-    "title": "Release notes — NexusMigrate v1.2.6",
+    "title": "Release notes — NexusMigrate v1.2.7",
     "loading": "Loading release notes…",
     "close": "Close"
   },
@@ -308,7 +308,21 @@
     "paths": "Matching paths",
     "andMore": "+ {{count}} more",
     "root": "(root)",
-    "done": "Pre-scan finished: {{count}} folders visited."
+    "done": "Pre-scan finished: {{count}} folders visited.",
+    "persisted": "Pre-scan restored from the latest session ({{count}} folders visited)."
+  },
+  "pdf": {
+    "button": "PDF report (landscape)",
+    "generating": "Generating PDF report…",
+    "done": "PDF report generated.",
+    "error": "Failed to generate the PDF report.",
+    "page": "Page",
+    "generatedAt": "Generated on",
+    "appVersion": "NexusMigration v1.2.7 — A4 landscape report",
+    "historyTitle": "History",
+    "auditTitle": "Audit",
+    "orgTitle": "Diagnostics & Recommendations",
+    "projectionTitle": "SharePoint target architecture"
   },
   "pagination": {
     "rowsPerPage": "Rows per page",
