@@ -50,6 +50,7 @@
     "exportCsvPathRequired": "Saisissez le fichier CSV de destination.",
     "exportCsvSuccess": "Rapport exporté ({{count}} lignes) : {{path}}",
     "applyRemediation": "Appliquer les corrections",
+    "applyRemediationDisabled": "Application des corrections désactivée en v1.2.6.",
     "applyModeLabel": "Mode d'application",
     "applyModeCopy": "Copie vers un répertoire cible assaini",
     "applyModeRename": "Renommage sur place",
@@ -182,7 +183,7 @@
   },
   "releaseNotes": {
     "button": "Notes de version",
-    "title": "Notes de version — NexusMigrate v1.2.5",
+    "title": "Notes de version — NexusMigrate v1.2.6",
     "loading": "Chargement des notes de version…",
     "close": "Fermer"
   },

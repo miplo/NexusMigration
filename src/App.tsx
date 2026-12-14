@@ -931,8 +931,20 @@ function App() {
     session.status === "migrating" ||
     (isAnyTaskRunning && session.id === selectedSessionId);
 
+  // V1.2.6 — la couleur pastel de la page vit sur le fond de page (derrière
+  // les blocs), plus sur les blocs eux-mêmes (blanc/gris) : Historique bleu
+  // pastel, Audit jaune doux, Diagnostic vert d'eau, Architecture lavande.
+  const pageBackgroundClass =
+    activeView === "history"
+      ? "bg-sky-100"
+      : activeView === "audit"
+        ? "bg-amber-100"
+        : activeView === "org"
+          ? "bg-emerald-100"
+          : "bg-violet-100";
+
   return (
-    <main className="min-h-screen bg-neutral-50 text-neutral-900">
+    <main className={`min-h-screen ${pageBackgroundClass} text-neutral-900`}>
       {/* En-tête figé (v1.2.0 « Figer les volets ») : barre d'application
           (titre, sélecteur FR/EN, bouton ? Notes de version), bloc de
           lancement et Suivi du scan restent visibles pendant le scroll ;
@@ -958,8 +970,11 @@ function App() {
           <>
           {/* V1.2.5 — 4 onglets = 4 pages exclusives, couleurs pastel :
               Historique (bleu ciel), Audit (ambre doux), Diagnostic (vert
-              d'eau), Architecture (violet lavande). Sans ligne d'historique
-              sélectionnée, les 3 derniers boutons sont grisés/désactivés. */}
+              d'eau), Architecture (violet lavande). V1.2.6 — les couleurs
+              pastel passent sur le fond des pages (<main>), les blocs restent
+              blanc/gris ; seuls les boutons d'onglet gardent leur couleur
+              d'accent. Sans ligne d'historique sélectionnée, les 3 derniers
+              boutons sont grisés/désactivés. */}
           <nav className="flex flex-wrap gap-2" aria-label={t("tabs.history")}>
             <button type="button" onClick={() => setActiveView("history")} aria-pressed={activeView === "history"} className={`rounded-lg px-3 py-1.5 text-sm font-medium ${activeView === "history" ? "bg-sky-200 text-sky-950 ring-1 ring-sky-300" : "border border-sky-200 bg-sky-50 text-sky-900 hover:bg-sky-100"}`}>{t("tabs.history")}</button>
             <button type="button" onClick={() => setActiveView("audit")} disabled={selectedSessionId === null} title={selectedSessionId === null ? t("tabs.selectSessionFirst") : undefined} aria-pressed={activeView === "audit"} className={`rounded-lg px-3 py-1.5 text-sm font-medium disabled:cursor-not-allowed disabled:opacity-50 ${activeView === "audit" ? "bg-amber-200 text-amber-950 ring-1 ring-amber-300" : "border border-amber-200 bg-amber-50 text-amber-900 hover:bg-amber-100"}`}>{t("tabs.audit")}</button>
@@ -976,7 +991,7 @@ function App() {
             seul le bandeau rétractable (ci-dessus) est commun à toutes les pages. */}
         {activeView === "history" ? (
         <>
-        <section className="rounded-xl border border-sky-200 bg-sky-50/60 p-4 shadow-sm">
+        <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -1018,7 +1033,7 @@ function App() {
             <p className="mt-3 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>
           ) : null}
         </section>
-        <section className="rounded-xl border border-sky-200 bg-sky-50/60 p-4 shadow-sm">
+        <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
           <h2 className="text-base font-semibold">{t("progress.title")}</h2>
           <p className="mt-1 text-sm text-neutral-500">{t(progressStatusKey)}</p>
           <dl className="mt-4 grid grid-cols-2 gap-3 text-sm md:grid-cols-6">
@@ -1098,9 +1113,9 @@ function App() {
           Audit & Remédiation ou page Diagnostic selon l'onglet actif. */}
       {activeView === "history" ? (
       <div className="w-full space-y-6 px-6 py-6">
-        <section className="rounded-xl border border-sky-200 bg-sky-50/60 p-4 shadow-sm">
+        <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
           <div className="flex items-center justify-between">
-            <h2 className="text-base font-semibold text-sky-950">{t("sessions.title")}</h2>
+            <h2 className="text-base font-semibold text-neutral-900">{t("sessions.title")}</h2>
             <button
               type="button"
               onClick={() => void loadSessions()}
@@ -1132,8 +1147,8 @@ function App() {
                     <tr
                       key={session.id}
                       onClick={() => void handleSelectSession(session.id)}
-                      className={`cursor-pointer border-b border-neutral-100 hover:bg-sky-100/70 ${
-                        selectedSessionId === session.id ? "bg-sky-100" : ""
+                      className={`cursor-pointer border-b border-neutral-100 hover:bg-neutral-100 ${
+                        selectedSessionId === session.id ? "bg-neutral-100" : ""
                       }`}
                     >
                       <td className="max-w-72 truncate px-2 py-2" title={session.source_path}>
@@ -1180,9 +1195,9 @@ function App() {
         {activeView === "history" ? <PrescanPanel t={t} results={prescanResults} loading={prescanLoading} doneMessage={prescanDone} /> : null}
         {activeView === "audit" ? (
         <>
-        <section className="rounded-xl border border-amber-200 bg-amber-50/60 p-4 shadow-sm">
+        <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
           <div className="flex items-center justify-between">
-            <h2 className="flex items-center gap-2 text-base font-semibold text-amber-950">{t("audit.title")} <HelpTooltip text={t("help.auditStatuses")} /></h2>
+            <h2 className="flex items-center gap-2 text-base font-semibold text-neutral-900">{t("audit.title")} <HelpTooltip text={t("help.auditStatuses")} /></h2>
             <div className="flex flex-wrap gap-2">
               <button
                 type="button"
@@ -1203,10 +1218,15 @@ function App() {
               >
                 {t("audit.exportCsv")}
               </button>
+              {/* V1.2.6 — bouton laissé apparent mais désactivé en
+                  permanence : l'application des corrections est suspendue
+                  (backend et modale de confirmation conservés intacts,
+                  réactivation = retirer `disabled`). */}
               <button
                 type="button"
                 onClick={() => setConfirmApplyOpen(true)}
-                disabled={selectedSessionId === null || isApplying || isAnyTaskRunning}
+                disabled
+                title={t("audit.applyRemediationDisabled")}
                 className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-1.5 text-sm font-medium text-amber-900 hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {t("audit.applyRemediation")}
@@ -1357,8 +1377,8 @@ function App() {
             </>
           )}
         </section>
-        <section className="rounded-xl border border-amber-200 bg-amber-50/60 p-4 shadow-sm">
-          <h2 className="flex items-center gap-2 text-base font-semibold text-amber-950">{t("dlp.title")} <HelpTooltip text={t("help.sensitivityRC")} /></h2>
+        <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
+          <h2 className="flex items-center gap-2 text-base font-semibold text-neutral-900">{t("dlp.title")} <HelpTooltip text={t("help.sensitivityRC")} /></h2>
           <p className="mt-1 text-sm text-neutral-500">{t("dlp.count", { count: sensitiveFiles.length })} · {t("dlp.note")}</p>
           {selectedSessionId === null ? (
             <p className="mt-3 text-sm text-neutral-500">{t("dlp.selectSession")}</p>
@@ -1579,11 +1599,11 @@ interface OrgDiagnosticPanelProps {
 }
 
 function OrgDiagnosticPanel({ t, selectedSessionId, orgReport, orgLoading, orgProgress, orgExportPath, setOrgExportPath, orgExportSuccess, onAnalyze, onExport, disabled }: OrgDiagnosticPanelProps) {
-  if (selectedSessionId === null) return <section className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-4 shadow-sm"><h2 className="text-base font-semibold text-emerald-950">{t("org.title")}</h2><p className="mt-3 text-sm text-neutral-500">{t("org.selectSession")}</p></section>;
+  if (selectedSessionId === null) return <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm"><h2 className="text-base font-semibold text-neutral-900">{t("org.title")}</h2><p className="mt-3 text-sm text-neutral-500">{t("org.selectSession")}</p></section>;
   return (
-    <section className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-4 shadow-sm">
+    <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div><h2 className="text-base font-semibold text-emerald-950">{t("org.title")}</h2><p className="mt-1 text-sm text-neutral-500">{t("org.subtitle")}</p></div>
+        <div><h2 className="text-base font-semibold text-neutral-900">{t("org.title")}</h2><p className="mt-1 text-sm text-neutral-500">{t("org.subtitle")}</p></div>
         <button type="button" onClick={onAnalyze} disabled={orgLoading || disabled} className="rounded-lg bg-emerald-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-emerald-700 disabled:opacity-50">{t("org.analyze")}</button>
       </div>
       {orgLoading ? (
@@ -1607,7 +1627,7 @@ function OrgDiagnosticPanel({ t, selectedSessionId, orgReport, orgLoading, orgPr
           <p className="mt-3 text-xs text-neutral-500">{t("org.generatedAt", { date: formatDate(orgReport.generated_at) })}</p>
           <div className="mt-4 grid gap-3 md:grid-cols-4">
             <div className="rounded-lg border border-neutral-200 bg-neutral-50 p-3"><p className="flex items-center gap-2 text-xs text-neutral-500">{t("org.kpiUsefulTitle")} <HelpTooltip text={t("help.usefulVsGross")} /></p><p className="mt-1 text-lg font-semibold">{formatBytes(orgReport.useful_size_bytes)}</p><p className="text-xs text-neutral-500">{t("org.kpiUsefulSub", { total: formatBytes(orgReport.total_size_bytes), files: orgReport.total_files.toLocaleString() })}</p></div>
-            <div className="rounded-lg border border-amber-200 bg-amber-50 p-3"><p className="flex items-center gap-2 text-xs text-neutral-500">{t("org.kpiRotTitle")} <HelpTooltip text={t("help.rot")} /></p><p className="mt-1 text-lg font-semibold">{formatBytes(orgReport.rot.reclaimable_bytes)} ({orgReport.rot_percent.toFixed(1)} %)</p><p className="text-xs text-neutral-600">{t("org.kpiRotSub", { dup: formatBytes(orgReport.rot.duplicate_wasted_bytes), obs: formatBytes(orgReport.rot.obsolete_bytes), triv: formatBytes(orgReport.rot.trivial_bytes) })}</p></div>
+            <div className="rounded-lg border border-neutral-200 bg-neutral-50 p-3"><p className="flex items-center gap-2 text-xs text-neutral-500">{t("org.kpiRotTitle")} <HelpTooltip text={t("help.rot")} /></p><p className="mt-1 text-lg font-semibold">{formatBytes(orgReport.rot.reclaimable_bytes)} ({orgReport.rot_percent.toFixed(1)} %)</p><p className="text-xs text-neutral-600">{t("org.kpiRotSub", { dup: formatBytes(orgReport.rot.duplicate_wasted_bytes), obs: formatBytes(orgReport.rot.obsolete_bytes), triv: formatBytes(orgReport.rot.trivial_bytes) })}</p></div>
             <div className="rounded-lg border border-neutral-200 bg-neutral-50 p-3"><p className="flex items-center gap-2 text-xs text-neutral-500">{t("org.kpiDepthTitle")} <HelpTooltip text={t("help.depth")} /></p><p className="mt-1 text-lg font-semibold">{orgReport.max_depth}</p><p className="text-xs text-neutral-500">{t("org.kpiDepthSub", { deep: orgReport.deep_files.toLocaleString(), avg: orgReport.average_depth.toFixed(1) })}</p></div>
             <div className="rounded-lg border border-red-200 bg-red-50 p-3"><p className="flex items-center gap-2 text-xs text-neutral-500">{t("org.kpiDlpTitle")} <HelpTooltip text={t("help.sensitivityRC")} /></p><p className="mt-1 text-lg font-semibold">{orgReport.restricted_files + orgReport.confidential_files}</p><p className="text-xs text-neutral-600">{t("org.kpiDlpSub", { r: orgReport.restricted_files, c: orgReport.confidential_files })}</p></div>
           </div>
@@ -1702,8 +1722,8 @@ function PrescanPanel({ t, results, loading, doneMessage }: PrescanPanelProps) {
       </div>
     );
   return (
-    <section className="rounded-xl border border-sky-200 bg-sky-50/60 p-4 shadow-sm">
-      <h2 className="text-base font-semibold text-sky-950">{t("prescan.title")}</h2>
+    <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
+      <h2 className="text-base font-semibold text-neutral-900">{t("prescan.title")}</h2>
       <p className="mt-1 text-sm text-neutral-500">{t("prescan.subtitle")}</p>
       {loading ? (
         <p className="mt-3 flex items-center gap-3 text-sm text-neutral-600" role="status" aria-live="polite">
@@ -1721,15 +1741,15 @@ function PrescanPanel({ t, results, loading, doneMessage }: PrescanPanelProps) {
               <p className="text-xs text-red-700">{t("prescan.dormant")}</p>
               <p className="mt-1 text-lg font-semibold text-red-700">{results.dormant_folders.length.toLocaleString()}</p>
             </div>
-            <div className="rounded-lg border border-amber-200 bg-amber-50 p-3">
+            <div className="rounded-lg border border-neutral-200 bg-neutral-50 p-3">
               <p className="text-xs text-neutral-600">{t("prescan.old")}</p>
               <p className="mt-1 text-lg font-semibold">{results.old_folders.length.toLocaleString()}</p>
             </div>
-            <div className="rounded-lg border border-orange-200 bg-orange-50 p-3">
+            <div className="rounded-lg border border-neutral-200 bg-neutral-50 p-3">
               <p className="text-xs text-neutral-600">{t("prescan.deep")}</p>
               <p className="mt-1 text-lg font-semibold">{results.deep_trees.length.toLocaleString()}</p>
             </div>
-            <div className="rounded-lg border border-violet-200 bg-violet-50 p-3">
+            <div className="rounded-lg border border-neutral-200 bg-neutral-50 p-3">
               <p className="text-xs text-neutral-600">{t("prescan.catchall")}</p>
               <p className="mt-1 text-lg font-semibold">{results.fourre_tout_folders.length.toLocaleString()}</p>
             </div>
@@ -1967,18 +1987,18 @@ function TargetProjectionPanel(props: TargetProjectionPanelProps) {
 
   if (selectedSessionId === null) {
     return (
-      <section className="mt-4 rounded-xl border border-violet-200 bg-violet-50/60 p-4 shadow-sm">
-        <h2 className="text-base font-semibold text-violet-950">{t("projection.title")}</h2>
+      <section className="mt-4 rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
+        <h2 className="text-base font-semibold text-neutral-900">{t("projection.title")}</h2>
         <p className="mt-3 text-sm text-neutral-500">{t("projection.selectSession")}</p>
       </section>
     );
   }
 
   return (
-    <section className="mt-4 rounded-xl border border-violet-200 bg-violet-50/60 p-4 shadow-sm">
+    <section className="mt-4 rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h2 className="text-base font-semibold text-violet-950">{t("projection.title")}</h2>
+          <h2 className="text-base font-semibold text-neutral-900">{t("projection.title")}</h2>
           <p className="mt-1 max-w-3xl text-sm text-neutral-500">{t("projection.subtitle")}</p>
         </div>
         <button
@@ -2102,12 +2122,12 @@ function TargetProjectionPanel(props: TargetProjectionPanelProps) {
               <p className="text-xs text-neutral-500">{t("projection.totalVolume")}</p>
               <p className="mt-1 text-lg font-semibold">{formatBytes(projection.total_bytes)}</p>
             </div>
-            <div className="rounded-lg border border-violet-200 bg-violet-50 p-3">
+            <div className="rounded-lg border border-neutral-200 bg-neutral-50 p-3">
               <p className="text-xs text-neutral-600">{t("projection.dedupGain")}</p>
               <p className="mt-1 text-lg font-semibold">{formatBytes(projection.deduplicated_bytes)}</p>
               <p className="text-xs text-neutral-600">×{projection.deduplicated_count.toLocaleString()}</p>
             </div>
-            <div className="rounded-lg border border-amber-200 bg-amber-50 p-3">
+            <div className="rounded-lg border border-neutral-200 bg-neutral-50 p-3">
               <p className="text-xs text-neutral-600">{t("projection.rotArchived")}</p>
               <p className="mt-1 text-lg font-semibold">{formatBytes(projection.rot_bytes)}</p>
               <p className="text-xs text-neutral-600">×{projection.rot_archived_count.toLocaleString()}</p>
