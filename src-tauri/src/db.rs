@@ -263,6 +263,8 @@ pub fn init_db(db_path: &str) -> DbResult<Connection> {
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     conn.execute_batch(MIGRATIONS)?;
     ensure_sensitivity_columns(&conn)?;
+    ensure_projection_columns(&conn)?;
+    seed_default_classification_rules(&conn)?;
     Ok(conn)
 }
 
@@ -276,6 +278,76 @@ fn ensure_sensitivity_columns(conn: &Connection) -> DbResult<()> {
     }
     if !cols.iter().any(|c| c == "sensitivity_reasons") {
         conn.execute("ALTER TABLE scanned_files ADD COLUMN sensitivity_reasons TEXT", [])?;
+    }
+    Ok(())
+}
+
+/// Migration sûre : ajoute les colonnes de projection cible si absentes
+/// sur une base existante.
+fn ensure_projection_columns(conn: &Connection) -> DbResult<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(scanned_files)")?;
+    let cols: Vec<String> = stmt.query_map([], |r| r.get::<_, String>(1))?.filter_map(|r| r.ok()).collect();
+    drop(stmt);
+    for (name, ddl) in [
+        ("projected_site", "TEXT"),
+        ("projected_library", "TEXT"),
+        ("projected_path", "TEXT"),
+        ("projection_action", "TEXT"),
+        ("projection_reason", "TEXT"),
+    ] {
+        if !cols.iter().any(|c| c == name) {
+            conn.execute(&format!("ALTER TABLE scanned_files ADD COLUMN {name} {ddl}"), [])?;
+        }
+    }
+    Ok(())
+}
+
+/// Règle de la matrice de classification (V1.2.1) : mots-clés séparés par
+/// `;`, comparés insensibles à la casse et aux accents.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClassificationRule {
+    pub id: i64,
+    pub name: String,
+    pub priority: i64,
+    pub keywords: String,
+    #[serde(default)]
+    pub required_sensitivity: Option<String>,
+    pub target_site: String,
+    #[serde(default = "default_target_library")]
+    pub target_library: String,
+    #[serde(default)]
+    pub target_subfolder: Option<String>,
+    #[serde(default = "default_enabled_true")]
+    pub enabled: bool,
+}
+
+fn default_target_library() -> String { "Documents".to_string() }
+fn default_enabled_true() -> bool { true }
+
+/// Pré-remplit la matrice par défaut (10 sites cibles) si la table est vide.
+pub fn seed_default_classification_rules(conn: &Connection) -> DbResult<()> {
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM classification_rules", [], |r| r.get(0))?;
+    if count > 0 {
+        return Ok(());
+    }
+    type SeedRule = (&'static str, i64, &'static str, Option<&'static str>, &'static str, Option<&'static str>);
+    const SEED: &[SeedRule] = &[
+        ("RH & Paie", 10, "rh;ressources humaines;paie;salaire;arret maladie;carriere;agent;recrutement", Some("restricted"), "SITE-RH", None),
+        ("Comptabilité & Finances", 20, "compta;comptabilite;budget;facture;mandat;titre;rib;iban;tresorerie;finance", None, "SITE-COMPTA", None),
+        ("Services à la personne", 30, "service a la personne;services a la personne;social;cias;autonomie;france services;aide a domicile;portage", None, "SITE-SERVICES-PERSONNE", None),
+        ("Pôle technique", 30, "technique;voirie;batiment;eau;assainissement;dechet;atelier;patrimoine;travaux;maintenance", None, "SITE-POLE-TECHNIQUE", None),
+        ("Communication", 30, "communication;presse;charte;affiche;bulletin;reseaux sociaux;evenementiel;site internet", None, "SITE-COMMUNICATION", None),
+        ("Enfance Jeunesse Culture - Médiathèque & Fablab", 30, "enfance;jeunesse;culture;mediatheque;fablab;alsh;creche;ram;rpe;lecture;spectacle", None, "SITE-ENFANCE-JEUNESSE-CULTURE", Some("{sub_pole}")),
+        ("Planification & Transition", 30, "planification;transition;ecologique;pcaet;energie;mobilite;agriculture;alimentation;pat;climat", None, "SITE-PLANIFICATION-TRANSITION", None),
+        ("Tourisme", 30, "tourisme;office de tourisme;randonnee;hebergement;taxe de sejour;station;promotion", None, "SITE-TOURISME", None),
+        ("Urbanisme", 30, "urbanisme;plui;permis;ads;foncier;cadastre;habitat;opah;amenagement", None, "SITE-URBANISME", None),
+        ("Direction & Administration", 40, "direction;dgs;conseil;bureau;deliberation;arrete;juridique;accueil;secretariat;administration", None, "SITE-DIRECTION", None),
+    ];
+    for (name, priority, keywords, req, site, sub) in SEED {
+        conn.execute(
+            "INSERT INTO classification_rules (name, priority, keywords, required_sensitivity, target_site, target_library, target_subfolder, enabled) VALUES (?1, ?2, ?3, ?4, ?5, 'Documents', ?6, 1)",
+            params![name, priority, keywords, req, site, sub],
+        )?;
     }
     Ok(())
 }
@@ -314,6 +386,11 @@ CREATE TABLE IF NOT EXISTS scanned_files (
     proposed_path TEXT,
     sensitivity_level TEXT NOT NULL DEFAULT 'internal',
     sensitivity_reasons TEXT,
+    projected_site TEXT,
+    projected_library TEXT,
+    projected_path TEXT,
+    projection_action TEXT,
+    projection_reason TEXT,
     UNIQUE(session_id, relative_path)
 );
 CREATE INDEX IF NOT EXISTS idx_scanned_files_session ON scanned_files(session_id);
@@ -364,6 +441,18 @@ CREATE TABLE IF NOT EXISTS remediation_log (
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_remediation_log_session ON remediation_log(session_id);
+CREATE TABLE IF NOT EXISTS classification_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    priority INTEGER NOT NULL DEFAULT 100,
+    keywords TEXT NOT NULL DEFAULT '',
+    required_sensitivity TEXT,
+    target_site TEXT NOT NULL,
+    target_library TEXT NOT NULL DEFAULT 'Documents',
+    target_subfolder TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_classification_rules_priority ON classification_rules(priority, id);
 CREATE TRIGGER IF NOT EXISTS update_sessions_updated_at
 AFTER UPDATE ON sessions
 BEGIN
@@ -892,6 +981,137 @@ pub fn list_rename_rules(conn: &Connection, session_id: i64) -> DbResult<Vec<Ren
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rules)
+}
+
+fn map_row_to_classification_rule(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClassificationRule> {
+    Ok(ClassificationRule {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        priority: row.get(2)?,
+        keywords: row.get(3)?,
+        required_sensitivity: row.get(4)?,
+        target_site: row.get(5)?,
+        target_library: row.get(6)?,
+        target_subfolder: row.get(7)?,
+        enabled: row.get::<_, i32>(8)? != 0,
+    })
+}
+
+/// Toutes les règles de classification (matrice V1.2.1), triées par priorité croissante.
+pub fn list_classification_rules(conn: &Connection) -> DbResult<Vec<ClassificationRule>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, priority, keywords, required_sensitivity, target_site, target_library, target_subfolder, enabled \
+         FROM classification_rules ORDER BY priority, id",
+    )?;
+    let rules = stmt.query_map([], map_row_to_classification_rule)?.collect::<Result<Vec<_>, _>>()?;
+    Ok(rules)
+}
+
+/// Insère ou met à jour une règle (`id <= 0` = création). Retourne l'`id`.
+pub fn save_classification_rule(conn: &Connection, rule: &ClassificationRule) -> DbResult<i64> {
+    if rule.id > 0 {
+        conn.execute(
+            "UPDATE classification_rules SET name = ?1, priority = ?2, keywords = ?3, required_sensitivity = ?4, target_site = ?5, target_library = ?6, target_subfolder = ?7, enabled = ?8 WHERE id = ?9",
+            params![rule.name, rule.priority, rule.keywords, rule.required_sensitivity, rule.target_site, rule.target_library, rule.target_subfolder, i32::from(rule.enabled), rule.id],
+        )?;
+        Ok(rule.id)
+    } else {
+        conn.execute(
+            "INSERT INTO classification_rules (name, priority, keywords, required_sensitivity, target_site, target_library, target_subfolder, enabled) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![rule.name, rule.priority, rule.keywords, rule.required_sensitivity, rule.target_site, rule.target_library, rule.target_subfolder, i32::from(rule.enabled)],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+}
+
+/// Supprime une règle ; retourne `true` si elle existait.
+pub fn delete_classification_rule(conn: &Connection, rule_id: i64) -> DbResult<bool> {
+    let n = conn.execute("DELETE FROM classification_rules WHERE id = ?1", params![rule_id])?;
+    Ok(n > 0)
+}
+
+/// Ligne minimale d'un fichier pour la projection cible (V1.2.1).
+#[derive(Debug, Clone)]
+pub struct ProjectionFileRow {
+    pub id: i64,
+    pub relative_path: String,
+    pub name: String,
+    pub size_bytes: i64,
+    pub modified_at: DateTime<Utc>,
+    pub sensitivity_level: SensitivityLevel,
+}
+
+/// Tous les fichiers d'une session, pour le moteur de projection.
+pub fn list_files_for_projection(conn: &Connection, session_id: i64) -> DbResult<Vec<ProjectionFileRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, relative_path, name, size_bytes, modified_at, sensitivity_level FROM scanned_files WHERE session_id = ?1 ORDER BY id",
+    )?;
+    let rows = stmt.query_map(params![session_id], |row| {
+        Ok(ProjectionFileRow {
+            id: row.get(0)?,
+            relative_path: row.get(1)?,
+            name: row.get(2)?,
+            size_bytes: row.get(3)?,
+            modified_at: parse_datetime(&row.get::<_, String>(4)?).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
+            sensitivity_level: parse_sensitivity_level(&row.get::<_, String>(5).unwrap_or_else(|_| "internal".into())),
+        })
+    })?.collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Écrit la projection cible d'un fichier (site, bibliothèque, chemin projeté, action, motif).
+pub fn update_file_projection(
+    conn: &Connection,
+    file_id: i64,
+    site: Option<&str>,
+    library: Option<&str>,
+    projected_path: Option<&str>,
+    action: Option<&str>,
+    reason: Option<&str>,
+) -> DbResult<()> {
+    conn.execute(
+        "UPDATE scanned_files SET projected_site = ?1, projected_library = ?2, projected_path = ?3, projection_action = ?4, projection_reason = ?5 WHERE id = ?6",
+        params![site, library, projected_path, action, reason, file_id],
+    )?;
+    Ok(())
+}
+
+/// Ligne du plan de migration cible (export CSV V1.2.1).
+#[derive(Debug, Clone)]
+pub struct TargetMigrationRow {
+    pub relative_path: String,
+    pub projected_site: Option<String>,
+    // Bibliothèque SharePoint cible (ex. « Documents ») : persistée en base et
+    // exposée pour les futurs écrans ; le CSV V1.2.1 ne l'affiche pas encore.
+    #[allow(dead_code)]
+    pub projected_library: Option<String>,
+    pub projected_path: Option<String>,
+    pub projection_action: Option<String>,
+    pub sensitivity_level: String,
+    pub projection_reason: Option<String>,
+}
+
+/// Toutes les lignes du plan de migration cible d'une session (triées par chemin).
+pub fn get_target_migration_rows(conn: &Connection, session_id: i64) -> DbResult<Vec<TargetMigrationRow>> {
+    let has_session: i64 = conn.query_row("SELECT COUNT(*) FROM sessions WHERE id = ?1", params![session_id], |r| r.get(0))?;
+    if has_session == 0 {
+        return Err(DbError::Migration(format!("Session introuvable : {session_id}")));
+    }
+    let mut stmt = conn.prepare(
+        "SELECT relative_path, projected_site, projected_library, projected_path, projection_action, sensitivity_level, projection_reason FROM scanned_files WHERE session_id = ?1 ORDER BY relative_path",
+    )?;
+    let rows = stmt.query_map(params![session_id], |row| {
+        Ok(TargetMigrationRow {
+            relative_path: row.get(0)?,
+            projected_site: row.get(1)?,
+            projected_library: row.get(2)?,
+            projected_path: row.get(3)?,
+            projection_action: row.get(4)?,
+            sensitivity_level: row.get::<_, String>(5).unwrap_or_else(|_| "internal".into()),
+            projection_reason: row.get(6)?,
+        })
+    })?.collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
 }
 
 // API Lot 2 (règles de renommage) : insertion consommée par l'écran de config ultérieur.

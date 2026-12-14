@@ -1,10 +1,12 @@
 mod db;
 mod dlp_scanner;
 mod org_analyzer;
+mod projector;
 mod remediation_exec;
 mod remediator;
 mod sharepoint_audit;
 mod smb_scanner;
+mod structure_prescan;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -41,6 +43,8 @@ const SCAN_PROGRESS_EVENT: &str = "scan-progress";
 pub struct AppState {
     db: Arc<Mutex<Connection>>,
     cancel_scan: Mutex<Arc<AtomicBool>>,
+    /// Drapeau unique d'exécution lourde : empêche qu'une seule tâche (scan SMB, pré-analyse structurelle, ROT, projection…) tourne en même temps.
+    operation_active: Mutex<AtomicBool>,
     /// Sessions interrompues nettoyées au démarrage (v1.2.0, résilience) :
     /// exposé au frontend via `get_recovery_info`.
     recovered_session_ids: Vec<i64>,
@@ -51,6 +55,7 @@ impl AppState {
         Self {
             db: Arc::new(Mutex::new(conn)),
             cancel_scan: Mutex::new(Arc::new(AtomicBool::new(false))),
+            operation_active: Mutex::new(AtomicBool::new(false)),
             recovered_session_ids,
         }
     }
@@ -66,6 +71,55 @@ impl AppState {
             .lock()
             .map(|flag| Arc::clone(&flag))
             .map_err(|e| format!("Verrou d'annulation empoisonné : {e}"))
+    }
+
+    /// Verrouille l'exécution d'une opération lourde de façon RAII : si une
+    /// opération est déjà en cours, retourne une erreur ; sinon marque
+    /// l'opération comme active et retourne une garde qui relâchera le
+    /// drapeau automatiquement à la sortie de portée (y compris sur `?`).
+    fn acquire_operation(&self) -> Result<OperationGuard<'_>, String> {
+        let guard = self
+            .operation_active
+            .lock()
+            .map_err(|e| format!("Verrou d'opération active empoisonné : {e}"))?;
+        if guard.load(Ordering::SeqCst) {
+            Err("Une opération lourde est déjà en cours. Veuillez l'attendre ou l'annuler.".to_string())
+        } else {
+            guard.store(true, Ordering::SeqCst);
+            Ok(OperationGuard { state: self })
+        }
+    }
+
+    /// Lecture seule du drapeau d'opération active (sans le modifier).
+    fn is_operation_active(&self) -> Result<bool, String> {
+        let guard = self
+            .operation_active
+            .lock()
+            .map_err(|e| format!("Verrou d'opération active empoisonné : {e}"))?;
+        Ok(guard.load(Ordering::SeqCst))
+    }
+
+    /// Relâche le verrou d'opération lourde.
+    fn release_operation(&self) -> Result<(), String> {
+        let guard = self
+            .operation_active
+            .lock()
+            .map_err(|e| format!("Verrou d'opération active empoisonné : {e}"))?;
+        guard.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// Garde RAII du verrou d'opération lourde unique (v1.2.2) : relâche le
+/// drapeau `operation_active` à la sortie de portée, quel que soit le chemin
+/// de sortie (succès, erreur via `?`, annulation).
+struct OperationGuard<'a> {
+    state: &'a AppState,
+}
+
+impl Drop for OperationGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.state.release_operation();
     }
 }
 
@@ -247,6 +301,9 @@ async fn start_scan(
     window: tauri::Window,
     state: State<'_, AppState>,
 ) -> Result<i64, String> {
+    // Verrouillage unique RAII : libéré automatiquement en fin de fonction
+    // (tous les chemins de sortie, erreur et annulation inclus).
+    let _operation_guard = state.acquire_operation()?;
     // Réarmement du drapeau d'annulation pour ce nouveau scan.
     let cancel = state.cancel_flag()?;
     cancel.store(false, Ordering::SeqCst);
@@ -428,6 +485,7 @@ async fn start_scan(
         },
     );
 
+    // Le verrou d'opération est relâché par la garde RAII en sortie de fonction.
     match outcome {
         Ok(()) => Ok(session_id),
         Err(e) => Err(e),
@@ -475,6 +533,28 @@ fn delete_session(session_id: String, state: State<'_, AppState>) -> Result<bool
         .db
         .lock()
         .map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+    // Protection v1.2.2 : jamais supprimer une session en cours d'exécution
+    // (statut brut en base — couvre les valeurs héritées `running`,
+    // `in_progress`, `remediating` en plus de l'enum `SessionStatus`).
+    let status: Option<String> = conn
+        .query_row("SELECT status FROM sessions WHERE id = ?1", rusqlite::params![id], |r| {
+            r.get(0)
+        })
+        .ok();
+    if let Some(status) = status.as_deref() {
+        const ACTIVE_STATUSES: &[&str] = &[
+            "running",
+            "in_progress",
+            "scanning",
+            "auditing",
+            "remediating",
+        ];
+        if ACTIVE_STATUSES.contains(&status) {
+            return Err(format!(
+                "Impossible de supprimer la session {id} : elle est en cours d'exécution (statut « {status} »). Arrêtez d'abord le scan en cours."
+            ));
+        }
+    }
     db::delete_session(&mut conn, id)
         .map_err(|e| format!("Échec suppression session {id} : {e}"))
 }
@@ -502,6 +582,44 @@ fn get_recovery_info(state: State<'_, AppState>) -> RecoveryInfo {
         recovered_count: state.recovered_session_ids.len(),
         recovered_session_ids: state.recovered_session_ids.clone(),
     }
+}
+
+/// Retourne `true` si une opération lourde est en cours (scan SMB,
+/// pré-analyse de structure, analyse ROT, projection cible ou remédiation).
+/// Lecture seule du drapeau : ne modifie jamais l'état du verrou.
+#[tauri::command]
+fn is_any_task_running(state: State<'_, AppState>) -> Result<bool, String> {
+    state.is_operation_active()
+}
+
+/// Annule l'opération lourde en cours (scan SMB ou pré-analyse de structure)
+/// en passant le drapeau d'annulation partagé à `true`.
+#[tauri::command]
+fn cancel_active_scan(state: State<'_, AppState>) -> Result<(), String> {
+    let cancel = state.cancel_flag()?;
+    cancel.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+/// Pré-analyse structurelle d'un dossier (dossiers uniquement, sans ouvrir
+/// le contenu des fichiers). Exécutée en `spawn_blocking` et retourne
+/// directement les `PrescanResults` (v1.2.2, sans événement de progression).
+#[tauri::command]
+async fn prescan_folder_structure(
+    root_path: String,
+    state: State<'_, AppState>,
+) -> Result<crate::structure_prescan::PrescanResults, String> {
+    // Verrouillage unique RAII.
+    let _operation_guard = state.acquire_operation()?;
+    // Drapeau d'annulation partagé, réarmé pour cette pré-analyse.
+    let cancel = state.cancel_flag()?;
+    cancel.store(false, Ordering::SeqCst);
+    let root = std::path::PathBuf::from(&root_path);
+    tokio::task::spawn_blocking(move || {
+        crate::structure_prescan::prescan_folder_structure(&root, &cancel)
+    })
+    .await
+    .map_err(|e| format!("Tâche de pré-analyse terminée anormalement : {e}"))?
 }
 
 /// Récupère les anomalies d'audit d'une session.
@@ -687,6 +805,9 @@ async fn apply_remediation(
         }
     };
 
+    // Verrouillage unique RAII (v1.2.2) : une seule opération lourde à la fois.
+    let _operation_guard = state.acquire_operation()?;
+
     // Lecture session/fichiers sous verrou bref, exécution disque hors
     // verrou dans spawn_blocking, journalisation par fichier (verrou bref).
     let db = state.db_arc();
@@ -696,6 +817,58 @@ async fn apply_remediation(
     .await
     .map_err(|e| format!("Tâche d'application terminée anormalement : {e}"))?
 }
+
+/// V1.2.1 : matrice de classification éditable (pôles -> sites cibles).
+#[tauri::command]
+fn list_classification_rules(state: State<'_, AppState>) -> Result<Vec<db::ClassificationRule>, String> {
+    let conn = state.db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+    db::list_classification_rules(&conn).map_err(|e| format!("Échec matrice de classification : {e}"))
+}
+
+#[tauri::command]
+fn save_classification_rule(rule: db::ClassificationRule, state: State<'_, AppState>) -> Result<i64, String> {
+    if rule.name.trim().is_empty() {
+        return Err("Le nom de la règle est requis.".to_string());
+    }
+    if rule.target_site.trim().is_empty() {
+        return Err("Le site cible est requis.".to_string());
+    }
+    let conn = state.db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+    db::save_classification_rule(&conn, &rule).map_err(|e| format!("Échec enregistrement règle : {e}"))
+}
+
+#[tauri::command]
+fn delete_classification_rule(rule_id: i64, state: State<'_, AppState>) -> Result<bool, String> {
+    let conn = state.db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+    db::delete_classification_rule(&conn, rule_id).map_err(|e| format!("Échec suppression règle {rule_id} : {e}"))
+}
+
+/// V1.2.1 : calcule la projection cible SharePoint d'une session
+/// (`projector::project_session_to_target`) en `spawn_blocking` (SHA-256 disque).
+#[tauri::command]
+async fn run_target_projection(session_id: String, state: State<'_, AppState>) -> Result<projector::ProjectionSummary, String> {
+    // Verrouillage unique RAII (v1.2.2).
+    let _operation_guard = state.acquire_operation()?;
+    let db = state.db_arc();
+    tokio::task::spawn_blocking(move || {
+        let conn = db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+        projector::project_session_to_target(&conn, &session_id)
+    })
+    .await
+    .map_err(|e| format!("Tâche de projection terminée anormalement : {e}"))?
+}
+
+/// V1.2.1 : exporte le plan de migration cible en CSV (BOM UTF-8).
+#[tauri::command]
+fn export_target_migration_csv(session_id: String, output_path: String, state: State<'_, AppState>) -> Result<usize, String> {
+    let id: i64 = session_id.parse().map_err(|_| format!("session_id invalide : {session_id:?}"))?;
+    if output_path.trim().is_empty() {
+        return Err("Chemin de sortie vide.".to_string());
+    }
+    let conn = state.db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+    projector::export_target_migration_csv_to_file(&conn, id, &std::path::PathBuf::from(output_path))
+}
+
 
 /// Événement Tauri émis vers la fenêtre pendant l'analyse organisationnelle.
 const ORG_PROGRESS_EVENT: &str = "org-analysis-progress";
@@ -725,6 +898,8 @@ async fn analyze_organization(
     window: tauri::Window,
     state: State<'_, AppState>,
 ) -> Result<crate::org_analyzer::OrgDiagnosticReport, String> {
+    // Verrouillage unique RAII : libéré automatiquement en sortie de fonction.
+    let _operation_guard = state.acquire_operation()?;
     let db = state.db_arc();
     tokio::task::spawn_blocking(move || {
         let (progress_tx, progress_rx) =
@@ -753,6 +928,7 @@ async fn analyze_organization(
     .await
     .map_err(|e| format!("Tâche d'analyse organisationnelle terminée anormalement : {e}"))?
 }
+
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -796,6 +972,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             start_scan,
             cancel_scan,
+            cancel_active_scan,
+            is_any_task_running,
+            prescan_folder_structure,
             list_sessions,
             delete_session,
             get_release_notes,
@@ -805,7 +984,12 @@ pub fn run() {
             preview_remediation,
             export_audit_csv,
             apply_remediation,
-            analyze_organization
+            analyze_organization,
+            list_classification_rules,
+            save_classification_rule,
+            delete_classification_rule,
+            run_target_projection,
+            export_target_migration_csv
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
