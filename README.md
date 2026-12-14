@@ -1,4 +1,4 @@
-# NexusMigration — v1.2.4
+# NexusMigration — v1.2.5
 
 **NexusMigration** (by SYNÍR Studio) is a Windows desktop application
 (Tauri v2 · Rust · React 19 · TypeScript) dedicated to **auditing SMB file
@@ -89,6 +89,22 @@ pre-check stage.
 - Sections: SMB/local source + scan tracking, session history (SQLite),
   audit anomalies, correction simulation, CSV export and correction
   application with confirmation modal and detailed execution report.
+- **4 exclusive tabs = 4 pages (v1.2.5)** — **History** (default page:
+  scan launch, folder pre-analysis, scan tracking and session history),
+  **Audit** (SharePoint anomalies + DLP sensitive files, correction
+  Dry-Run, CSV export and application), **Diagnostics &
+  Recommendations** (organisational ROT report) and **SharePoint target
+  architecture** (pole projection). Each tab renders only its own page;
+  the collapsible sticky banner (title, FR/EN selector, `?` release-notes
+  button, tab bar) is the only element common to all pages. The Audit /
+  Diagnostics / Architecture tabs stay **greyed out** (`disabled`,
+  explanatory `title` tooltip) until a history row is selected — and the
+  app falls back to History if the selection disappears (e.g. session
+  deletion). A successful scan automatically switches to the Audit page
+  of the new session. Each tab/page carries its own **pastel colour**
+  (History sky blue, Audit soft amber, Diagnostics water green,
+  Architecture lavender violet) on the tab buttons, section cards and
+  primary actions.
 
 ## Installation & development
 
@@ -115,6 +131,36 @@ data directory (`app_data_dir`), tables `sessions`, `scanned_files`,
 `classification_rules`, `session_reports`.
 
 ## Release notes
+
+### v1.2.5 — History-default navigation, locked tabs & pastel pages
+
+- **History is now the default, exclusive tab** — on startup the app opens
+  on the **History** page (`activeView` default `"history"`), which hosts
+  everything that used to flood the common header: SMB/local scan launch,
+  folder-structure pre-analysis (launch + results panel) and scan tracking.
+- **One tab = one page** — Audit (SharePoint anomalies + DLP files +
+  remediation Dry-Run/CSV/apply), Diagnostics & Recommendations and
+  SharePoint target architecture each render **only their own panel**;
+  nothing from the other pages is mounted or visible. The only element
+  shared by all pages is the collapsible sticky banner (title, FR/EN
+  selector, `?` release-notes button, tab bar and chevron).
+- **Other tabs greyed out until a row is selected** — without a selected
+  history row, the Audit / Diagnostics / Architecture buttons are
+  `disabled` (greyed, `not-allowed` cursor, explanatory tooltip
+  "Select a row in the history first." — `tabs.selectSessionFirst`); a
+  guard effect forces the view back to History if the selection is later
+  cleared (session deletion).
+- **"Audit anomalies" renamed to "Audit"** (tab + panel title, FR/EN).
+- **Pastel colour per page** — History sky blue, Audit soft amber/coral,
+  Diagnostics water green, Architecture lavender violet: applied to the
+  tab buttons (active/inactive states), section cards, headings, primary
+  action buttons and the selected history row.
+- **Auto-switch to Audit after a scan** — a successful scan lands
+  directly on the Audit page of the newly created session.
+- **Version bumped to `1.2.5`** (`package.json`, `package-lock.json`,
+  `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`,
+  `src-tauri/tauri.conf.json`); FR/EN locales completed
+  (`tabs.history`, `tabs.selectSessionFirst`, release-notes titles).
 
 ### v1.2.4 — Per-session report persistence & reload (all 3 tabs)
 

@@ -35,7 +35,7 @@
     "size": "Volume"
   },
   "audit": {
-    "title": "Anomalies d'audit",
+    "title": "Audit",
     "empty": "Aucune anomalie pour cette session.",
     "selectSession": "Sélectionnez une session dans l'historique.",
     "relativePath": "Chemin relatif",
@@ -169,9 +169,11 @@
     "remediationModes": "Deux modes d'application des corrections. Copie assainie : copie les fichiers corrigés vers un répertoire cible neuf, source intacte — recommandé. Renommage sur place : renomme directement les fichiers existants à leur emplacement — définitif, à réserver aux cas maîtrisés. Dans les deux cas, aucun écrasement silencieux."
   },
   "tabs": {
-    "audit": "Anomalies d'audit",
+    "history": "Historique",
+    "audit": "Audit",
     "org": "Diagnostic & Préconisations",
-    "projection": "Architecture cible SharePoint"
+    "projection": "Architecture cible SharePoint",
+    "selectSessionFirst": "Sélectionnez d'abord une ligne dans l'historique."
   },
   "recovery": {
     "title": "Récupération au démarrage",
@@ -180,7 +182,7 @@
   },
   "releaseNotes": {
     "button": "Notes de version",
-    "title": "Notes de version — NexusMigrate v1.2.4",
+    "title": "Notes de version — NexusMigrate v1.2.5",
     "loading": "Chargement des notes de version…",
     "close": "Fermer"
   },

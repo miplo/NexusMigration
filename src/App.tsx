@@ -280,7 +280,14 @@ function App() {
   const [orgProgress, setOrgProgress] = useState<OrgAnalysisProgressPayload | null>(null);
   const [orgExportPath, setOrgExportPath] = useState("");
   const [orgExportSuccess, setOrgExportSuccess] = useState<string | null>(null);
-  const [activeView, setActiveView] = useState<"audit" | "org" | "projection">("audit");
+  // V1.2.5 — 4 pages exclusives (1 onglet = 1 page) : « Historique » par
+  // défaut ; Audit / Diagnostic / Architecture ne sont accessibles qu'après
+  // sélection d'une ligne d'historique (boutons grisés sinon).
+  const [activeView, setActiveView] = useState<"history" | "audit" | "org" | "projection">("history");
+  // V1.2.5 — sans ligne sélectionnée, seule la page Historique est accessible.
+  useEffect(() => {
+    if (selectedSessionId === null && activeView !== "history") setActiveView("history");
+  }, [activeView, selectedSessionId]);
   // V1.2.2 — verrou d'opération unique côté UI : polling `is_any_task_running`
   // (backend RAII) et désactivation des boutons de lancement tant qu'une
   // opération lourde tourne (scan SMB, pré-analyse, ROT, projection, remédiation).
@@ -551,6 +558,10 @@ function App() {
       void loadSensitiveFiles(sessionId);
       void loadOrgReport(sessionId);
       void loadProjectionSummary(sessionId);
+      // V1.2.5 — après un scan réussi, bascule automatiquement sur la page
+      // Audit de la nouvelle session (les onglets sont déverrouillés dès que
+      // `selectedSessionId` est positionné ci-dessus).
+      setActiveView("audit");
     } catch (e) {
       setError(toErrorMessage(e));
       setScanState("finished");
@@ -945,10 +956,15 @@ function App() {
           </header>
           {headerCollapsed ? null : (
           <>
-          <nav className="flex gap-2" aria-label={t("tabs.audit")}>
-            <button type="button" onClick={() => setActiveView("audit")} aria-pressed={activeView === "audit"} className={`rounded-lg px-3 py-1.5 text-sm font-medium ${activeView === "audit" ? "bg-neutral-900 text-white" : "border border-neutral-300 hover:bg-neutral-100"}`}>{t("tabs.audit")}</button>
-            <button type="button" onClick={() => setActiveView("org")} aria-pressed={activeView === "org"} className={`rounded-lg px-3 py-1.5 text-sm font-medium ${activeView === "org" ? "bg-neutral-900 text-white" : "border border-neutral-300 hover:bg-neutral-100"}`}>{t("tabs.org")}</button>
-            <button type="button" onClick={() => setActiveView("projection")} aria-pressed={activeView === "projection"} className={`rounded-lg px-3 py-1.5 text-sm font-medium ${activeView === "projection" ? "bg-neutral-900 text-white" : "border border-neutral-300 hover:bg-neutral-100"}`}>{t("tabs.projection")}</button>
+          {/* V1.2.5 — 4 onglets = 4 pages exclusives, couleurs pastel :
+              Historique (bleu ciel), Audit (ambre doux), Diagnostic (vert
+              d'eau), Architecture (violet lavande). Sans ligne d'historique
+              sélectionnée, les 3 derniers boutons sont grisés/désactivés. */}
+          <nav className="flex flex-wrap gap-2" aria-label={t("tabs.history")}>
+            <button type="button" onClick={() => setActiveView("history")} aria-pressed={activeView === "history"} className={`rounded-lg px-3 py-1.5 text-sm font-medium ${activeView === "history" ? "bg-sky-200 text-sky-950 ring-1 ring-sky-300" : "border border-sky-200 bg-sky-50 text-sky-900 hover:bg-sky-100"}`}>{t("tabs.history")}</button>
+            <button type="button" onClick={() => setActiveView("audit")} disabled={selectedSessionId === null} title={selectedSessionId === null ? t("tabs.selectSessionFirst") : undefined} aria-pressed={activeView === "audit"} className={`rounded-lg px-3 py-1.5 text-sm font-medium disabled:cursor-not-allowed disabled:opacity-50 ${activeView === "audit" ? "bg-amber-200 text-amber-950 ring-1 ring-amber-300" : "border border-amber-200 bg-amber-50 text-amber-900 hover:bg-amber-100"}`}>{t("tabs.audit")}</button>
+            <button type="button" onClick={() => setActiveView("org")} disabled={selectedSessionId === null} title={selectedSessionId === null ? t("tabs.selectSessionFirst") : undefined} aria-pressed={activeView === "org"} className={`rounded-lg px-3 py-1.5 text-sm font-medium disabled:cursor-not-allowed disabled:opacity-50 ${activeView === "org" ? "bg-emerald-200 text-emerald-950 ring-1 ring-emerald-300" : "border border-emerald-200 bg-emerald-50 text-emerald-900 hover:bg-emerald-100"}`}>{t("tabs.org")}</button>
+            <button type="button" onClick={() => setActiveView("projection")} disabled={selectedSessionId === null} title={selectedSessionId === null ? t("tabs.selectSessionFirst") : undefined} aria-pressed={activeView === "projection"} className={`rounded-lg px-3 py-1.5 text-sm font-medium disabled:cursor-not-allowed disabled:opacity-50 ${activeView === "projection" ? "bg-violet-200 text-violet-950 ring-1 ring-violet-300" : "border border-violet-200 bg-violet-50 text-violet-900 hover:bg-violet-100"}`}>{t("tabs.projection")}</button>
           </nav>
         {showRecoveryBanner ? (
           <p className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-900" role="status">
@@ -956,7 +972,11 @@ function App() {
             <button type="button" onClick={() => setRecoveryDismissed(true)} className="rounded-lg border border-amber-300 bg-white px-2 py-1 text-xs font-medium hover:bg-amber-100">{t("recovery.dismiss")}</button>
           </p>
         ) : null}
-        <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
+        {/* V1.2.5 — lancement + suivi ne vivent que sur la page Historique ;
+            seul le bandeau rétractable (ci-dessus) est commun à toutes les pages. */}
+        {activeView === "history" ? (
+        <>
+        <section className="rounded-xl border border-sky-200 bg-sky-50/60 p-4 shadow-sm">
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -998,7 +1018,7 @@ function App() {
             <p className="mt-3 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>
           ) : null}
         </section>
-        <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
+        <section className="rounded-xl border border-sky-200 bg-sky-50/60 p-4 shadow-sm">
           <h2 className="text-base font-semibold">{t("progress.title")}</h2>
           <p className="mt-1 text-sm text-neutral-500">{t(progressStatusKey)}</p>
           <dl className="mt-4 grid grid-cols-2 gap-3 text-sm md:grid-cols-6">
@@ -1042,6 +1062,8 @@ function App() {
             </button>
           ) : null}
         </section>
+        </>
+        ) : null}
           </>
           )}
         </div>
@@ -1074,10 +1096,11 @@ function App() {
       </div>
       {/* Contenu défilant situé sous le bandeau figé : Historique, page
           Audit & Remédiation ou page Diagnostic selon l'onglet actif. */}
+      {activeView === "history" ? (
       <div className="w-full space-y-6 px-6 py-6">
-        <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
+        <section className="rounded-xl border border-sky-200 bg-sky-50/60 p-4 shadow-sm">
           <div className="flex items-center justify-between">
-            <h2 className="text-base font-semibold">{t("sessions.title")}</h2>
+            <h2 className="text-base font-semibold text-sky-950">{t("sessions.title")}</h2>
             <button
               type="button"
               onClick={() => void loadSessions()}
@@ -1109,8 +1132,8 @@ function App() {
                     <tr
                       key={session.id}
                       onClick={() => void handleSelectSession(session.id)}
-                      className={`cursor-pointer border-b border-neutral-100 hover:bg-neutral-50 ${
-                        selectedSessionId === session.id ? "bg-neutral-100" : ""
+                      className={`cursor-pointer border-b border-neutral-100 hover:bg-sky-100/70 ${
+                        selectedSessionId === session.id ? "bg-sky-100" : ""
                       }`}
                     >
                       <td className="max-w-72 truncate px-2 py-2" title={session.source_path}>
@@ -1149,18 +1172,23 @@ function App() {
             </div>
           )}
         </section>
-        <PrescanPanel t={t} results={prescanResults} loading={prescanLoading} doneMessage={prescanDone} />
+      </div>
+      ) : null}
+      {/* V1.2.5 — contenu défilant des autres pages (Audit / Diagnostic /
+          Architecture) : chacune ne rend que son propre panneau. */}
+      <div className="w-full space-y-6 px-6 py-6">
+        {activeView === "history" ? <PrescanPanel t={t} results={prescanResults} loading={prescanLoading} doneMessage={prescanDone} /> : null}
         {activeView === "audit" ? (
         <>
-        <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
+        <section className="rounded-xl border border-amber-200 bg-amber-50/60 p-4 shadow-sm">
           <div className="flex items-center justify-between">
-            <h2 className="flex items-center gap-2 text-base font-semibold">{t("audit.title")} <HelpTooltip text={t("help.auditStatuses")} /></h2>
+            <h2 className="flex items-center gap-2 text-base font-semibold text-amber-950">{t("audit.title")} <HelpTooltip text={t("help.auditStatuses")} /></h2>
             <div className="flex flex-wrap gap-2">
               <button
                 type="button"
                 onClick={() => void handlePreviewRemediation()}
                 disabled={selectedSessionId === null || loadingIssues || isAnyTaskRunning}
-                className="rounded-lg bg-neutral-900 px-4 py-1.5 text-sm font-medium text-white hover:bg-neutral-700 disabled:cursor-not-allowed disabled:opacity-50"
+                className="rounded-lg bg-amber-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-amber-700 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {t("audit.previewRemediation")}
               </button>
@@ -1329,8 +1357,8 @@ function App() {
             </>
           )}
         </section>
-        <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
-          <h2 className="flex items-center gap-2 text-base font-semibold">{t("dlp.title")} <HelpTooltip text={t("help.sensitivityRC")} /></h2>
+        <section className="rounded-xl border border-amber-200 bg-amber-50/60 p-4 shadow-sm">
+          <h2 className="flex items-center gap-2 text-base font-semibold text-amber-950">{t("dlp.title")} <HelpTooltip text={t("help.sensitivityRC")} /></h2>
           <p className="mt-1 text-sm text-neutral-500">{t("dlp.count", { count: sensitiveFiles.length })} · {t("dlp.note")}</p>
           {selectedSessionId === null ? (
             <p className="mt-3 text-sm text-neutral-500">{t("dlp.selectSession")}</p>
@@ -1551,12 +1579,12 @@ interface OrgDiagnosticPanelProps {
 }
 
 function OrgDiagnosticPanel({ t, selectedSessionId, orgReport, orgLoading, orgProgress, orgExportPath, setOrgExportPath, orgExportSuccess, onAnalyze, onExport, disabled }: OrgDiagnosticPanelProps) {
-  if (selectedSessionId === null) return <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm"><h2 className="text-base font-semibold">{t("org.title")}</h2><p className="mt-3 text-sm text-neutral-500">{t("org.selectSession")}</p></section>;
+  if (selectedSessionId === null) return <section className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-4 shadow-sm"><h2 className="text-base font-semibold text-emerald-950">{t("org.title")}</h2><p className="mt-3 text-sm text-neutral-500">{t("org.selectSession")}</p></section>;
   return (
-    <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
+    <section className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-4 shadow-sm">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div><h2 className="text-base font-semibold">{t("org.title")}</h2><p className="mt-1 text-sm text-neutral-500">{t("org.subtitle")}</p></div>
-        <button type="button" onClick={onAnalyze} disabled={orgLoading || disabled} className="rounded-lg bg-neutral-900 px-4 py-1.5 text-sm font-medium text-white hover:bg-neutral-700 disabled:opacity-50">{t("org.analyze")}</button>
+        <div><h2 className="text-base font-semibold text-emerald-950">{t("org.title")}</h2><p className="mt-1 text-sm text-neutral-500">{t("org.subtitle")}</p></div>
+        <button type="button" onClick={onAnalyze} disabled={orgLoading || disabled} className="rounded-lg bg-emerald-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-emerald-700 disabled:opacity-50">{t("org.analyze")}</button>
       </div>
       {orgLoading ? (
         <div className="mt-4 rounded-lg border border-neutral-200 bg-neutral-50 p-4" role="status" aria-live="polite">
@@ -1674,8 +1702,8 @@ function PrescanPanel({ t, results, loading, doneMessage }: PrescanPanelProps) {
       </div>
     );
   return (
-    <section className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
-      <h2 className="text-base font-semibold">{t("prescan.title")}</h2>
+    <section className="rounded-xl border border-sky-200 bg-sky-50/60 p-4 shadow-sm">
+      <h2 className="text-base font-semibold text-sky-950">{t("prescan.title")}</h2>
       <p className="mt-1 text-sm text-neutral-500">{t("prescan.subtitle")}</p>
       {loading ? (
         <p className="mt-3 flex items-center gap-3 text-sm text-neutral-600" role="status" aria-live="polite">
@@ -1939,25 +1967,25 @@ function TargetProjectionPanel(props: TargetProjectionPanelProps) {
 
   if (selectedSessionId === null) {
     return (
-      <section className="mt-4 rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
-        <h2 className="text-base font-semibold">{t("projection.title")}</h2>
+      <section className="mt-4 rounded-xl border border-violet-200 bg-violet-50/60 p-4 shadow-sm">
+        <h2 className="text-base font-semibold text-violet-950">{t("projection.title")}</h2>
         <p className="mt-3 text-sm text-neutral-500">{t("projection.selectSession")}</p>
       </section>
     );
   }
 
   return (
-    <section className="mt-4 rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
+    <section className="mt-4 rounded-xl border border-violet-200 bg-violet-50/60 p-4 shadow-sm">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h2 className="text-base font-semibold">{t("projection.title")}</h2>
+          <h2 className="text-base font-semibold text-violet-950">{t("projection.title")}</h2>
           <p className="mt-1 max-w-3xl text-sm text-neutral-500">{t("projection.subtitle")}</p>
         </div>
         <button
           type="button"
           onClick={props.onRun}
           disabled={props.projectionLoading || props.disabled}
-          className="rounded-lg bg-neutral-900 px-4 py-2 text-sm font-medium text-white hover:bg-neutral-700 disabled:cursor-not-allowed disabled:opacity-50"
+          className="rounded-lg bg-violet-600 px-4 py-2 text-sm font-medium text-white hover:bg-violet-700 disabled:cursor-not-allowed disabled:opacity-50"
         >
           {props.projectionLoading ? t("projection.running") : t("projection.run")}
         </button>

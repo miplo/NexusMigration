@@ -35,7 +35,7 @@
     "size": "Volume"
   },
   "audit": {
-    "title": "Audit issues",
+    "title": "Audit",
     "empty": "No issues for this session.",
     "selectSession": "Select a session from the history.",
     "relativePath": "Relative path",
@@ -169,9 +169,11 @@
     "remediationModes": "Two ways to apply fixes. Sanitized copy: copies corrected files to a brand-new target folder, source untouched — recommended. Rename in place: renames existing files where they are — permanent, use carefully. In both cases, nothing is ever silently overwritten."
   },
   "tabs": {
-    "audit": "Audit anomalies",
+    "history": "History",
+    "audit": "Audit",
     "org": "Diagnostics & Recommendations",
-    "projection": "SharePoint target architecture"
+    "projection": "SharePoint target architecture",
+    "selectSessionFirst": "Select a row in the history first."
   },
   "recovery": {
     "title": "Startup recovery",
@@ -180,7 +182,7 @@
   },
   "releaseNotes": {
     "button": "Release notes",
-    "title": "Release notes — NexusMigrate v1.2.4",
+    "title": "Release notes — NexusMigrate v1.2.5",
     "loading": "Loading release notes…",
     "close": "Close"
   },
