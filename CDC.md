@@ -15,7 +15,7 @@
 ### 2. STACK TECHNIQUE & ARCHITECTURE DU PROJET
 - **Socle applicatif :** Tauri v2, Rust (édition 2021+), React 19, TypeScript strict, Tailwind CSS v4.
 - **Design System :** Thème clair épuré par défaut (avec bascule mode sombre/système), navigation latérale gauche, cartes d'indicateurs arrondies, tableaux de données lisibles et barre d'état de sécurité en pied de fenêtre.
-- **Persistance locale :** SQLite embarqué (`rusqlite` / `sqlx`) pour stocker l'inventaire des fichiers scannés, les anomalies détectées, les règles de renommage, la file de transfert et les journaux d'audit.
+- **Persistance locale :** SQLite embarqué et chiffré (`rusqlite` + SQLCipher, clé dans le Gestionnaire d'identifiants Windows) pour stocker l'inventaire des fichiers scannés, les anomalies détectées, les règles de renommage, la file de transfert et les journaux d'audit.
 - **Packaging Windows :** Exécutable natif Windows (`.exe` / installeur NSIS) généré via `npm run tauri build`.
 
 ```text

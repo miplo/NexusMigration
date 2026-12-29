@@ -1,4 +1,4 @@
-# NexusMigration — v2.0.0
+# NexusMigration — v2.1.0
 
 **NexusMigration** (by SYNÍR Studio) is a Windows desktop application
 (Tauri v2 · Rust · React 19 · TypeScript) dedicated to **auditing SMB file
@@ -20,15 +20,19 @@ pre-check stage.
   `relative_path` + 64 KB sample for light texts
   (`.txt/.csv/.md/.xml/.json/.log` ≤ 512 KB). Levels
   `public/internal/confidential/restricted` (highest priority wins).
-  *Restricted*: French NIR (social security number) and health/social keywords (sick leave, RQTH…).
-  *Confidential*: IBAN `FR76…`, BIC/banking, HR/payroll (payslip,
+  Whole-word matching, whatever the accents and separators (`arret_maladie`,
+  `Arrêt-maladie`); UTF-8, UTF-16 and ANSI texts. **PDF, Word and Excel contents
+  are not read**: those files are assessed from their name and folder only.
+  *Restricted*: French NIR (social security number, valid key or explicit context) and health/social keywords (sick leave, RQTH…).
+  *Confidential*: IBAN (country length and key checked), BIC/banking, HR/payroll (payslip,
   salary, employment contract…). In the database: `sensitivity_level` +
   `sensitivity_reasons` (categories separated by `;`, never the raw value), red/amber
   badge and counter in the UI, columns in the audit CSV.
 
 - **SMB / local scan** — high-performance recursive traversal of a UNC path
   (`\\serveur\partage\dossier`) or a local folder, with pattern-based
-  exclusions (`~$*`, `Thumbs.db`, `.DS_Store`, `*.tmp`), real-time tracking
+  exclusions (`~$*`, `Thumbs.db`, `.DS_Store`, `*.tmp`); hidden and excluded folders
+  are not traversed. Includes real-time tracking
   (files, folders, volume, errors, anomalies) and clean cancellation.
   Files and their anomalies are persisted to SQLite in transactional batches.
 - **SharePoint audit per segment** — each item is checked segment by
@@ -39,30 +43,33 @@ pre-check stage.
     (e.g. `Marché & Contrat_2026.pdf` passes the audit with **0 anomalies**);
   - **forbidden control characters**: detected regardless of configuration
     and reported as `U+XXXX` (`Error` severity, `invalid_chars` status);
-  - **spaces/dots at segment start/end**: reported as `Warning`
+  - **leading spaces, trailing spaces/dots**: reported as `Warning`
     (`leading_spaces`, `trailing_spaces`, `trailing_dots`), status
     `NameCorrected` (`name_fixed`) — correctable by the remediator, never
     blocking on their own;
   - **extended reserved names**: `CON`, `PRN`, `AUX`, `NUL`, `COM0..9`,
     `LPT0..9` — including the stem before the extension (e.g. `CON.txt`) —,
-    `_vti_`, `desktop.ini`, `forms` (case-insensitive comparison,
-    `reserved_name` status);
-  - **projected relative path length > 400 characters**
-    (`path_too_long`).
+    `.lock`, `desktop.ini`, names starting with `~$`, `_vti_` anywhere in a
+    name, `forms` at the root only (case-insensitive, `reserved_name` status);
+  - **relative path > 340 characters** (SharePoint maximum of 400, minus 60
+    reserved for the site and library) or **name > 255 characters**
+    (`path_too_long`);
+  - **empty files** (information) and **files over 250 GB** (error).
   Statuses: `ready`, `name_fixed`, `path_too_long`, `blocked`, `excluded`,
   `empty_file`, `reserved_name`, `invalid_chars`, `max_size_exceeded`.
 - **Rename simulation with collision resolution (Dry-Run)** — automatic
   cleanup: the 9 forbidden SharePoint Online characters and control
   characters are replaced by `_` (`&`, `#`, `%`, `{`, `}` are kept),
-  leading/trailing spaces and dots are trimmed, reserved names are prefixed
-  with `_`, smart truncation to 400 characters preserving the extension, and
-  `_1`, `_2`, … suffixes on collision (case-insensitive comparison). Literal
+  leading spaces and trailing spaces/dots are trimmed, reserved names are
+  prefixed with `_`, truncation to 340 characters preserves the extension and
+  the folders, and `_1`, `_2`, … suffixes resolve collisions, including with
+  files that are already compliant (case-insensitive comparison). Literal
   `RenameRule` rules applied in `priority, id` order (regex rules are ignored
   for lack of a `regex` dependency in v1).
-- **Secure application of corrections** — two modes, always after explicit
+- **Secure application of corrections** (disabled in the interface since v1.2.6) — two modes, always after explicit
   confirmation in the interface:
-  - **Sanitised copy** to a target directory, under the proposed path;
-  - **In-place rename** under the proposed path.
+  - **Sanitised copy** of the items to fix, dates preserved, to a target directory;
+  - **In-place rename**, contents first and folders last.
 
   No silent overwrite: an existing destination (or one already planned in
   the batch) is rejected immediately, missing sources and directory
@@ -116,7 +123,8 @@ pre-check stage.
 
 ## Installation & development
 
-Prerequisites: Node.js, Rust (MSVC), WebView2 (Windows 10/11).
+Prerequisites: Node.js, Rust (MSVC), WebView2 (Windows 10/11) and Perl (e.g.
+Strawberry Perl), needed to compile the OpenSSL used by the encrypted database.
 
 ```bash
 npm install
@@ -158,10 +166,11 @@ npm run tauri build    # Windows executable / NSIS installer
   (and the release notes shipped in the manifest) with **download & install**
   (live progress), defer or dismiss actions.
 
-To publish a release: bump the version, run a signed
-`npm run tauri build`, upload the NSIS/MSI installers, their `.sig`
-signatures and the generated `latest.json` to a GitHub Release tagged
-`v<version>`, then commit & push.
+To publish a release: bump the version, commit, then push a `v<version>` tag.
+`.github/workflows/release.yml` tests, builds, signs and publishes the
+installers and `latest.json`. It needs the `TAURI_SIGNING_PRIVATE_KEY` (and
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) repository secrets, holding the original
+key: installed versions reject any other signature.
 
 Quality gates (spec §5):
 
@@ -171,12 +180,44 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
-Local database: SQLite file `nexus_migrate.db` created in the application
-data directory (`app_data_dir`), tables `sessions`, `scanned_files`,
+Local database: file `nexus_migrate.db` in the application data directory
+(`app_data_dir`), **encrypted** with SQLCipher (AES-256). Its key exists only in
+the Windows Credential Manager of the current account: if it is lost, the
+unreadable database is set aside and a new one is created. Exported CSV and PDF
+reports are **not** encrypted. The database holds tables `sessions`, `scanned_files`,
 `audit_issues`, `rename_rules`, `sharepoint_mappings`, `remediation_log`,
 `classification_rules`, `session_reports`, `prescan_reports`.
 
+## License
+
+[GNU AGPL-3.0](LICENSE).
+
 ## Release notes
+
+### v2.1.0 — Accurate results & encrypted database
+
+**Run your scans again**: earlier results were inaccurate. Diagnostics and
+target projections computed by previous versions are discarded on first launch;
+sessions, file lists and classification rules are kept, but sensitivity levels
+are only updated by a new scan.
+
+- **Sensitive data** — names using `_` or `-` and ANSI texts are now recognised;
+  timestamps, bar codes and words such as "arabic" are no longer flagged. The
+  interface states that PDF, Word and Excel contents are not read.
+- **Folders are no longer counted as files** in diagnostics and projections.
+- **Target architecture** — health data is never routed to accounting; keywords
+  match whole words ("rib" no longer matches "contribution"); two different
+  files can no longer share the same target path.
+- **Duplicates** — only identical contents (SHA-256) are reported as duplicates.
+  Unreadable files and files over 100 MB are kept, with a note to check them.
+- **SharePoint rules** — names audited relative to the scanned folder; `_vti_`,
+  `.lock`, `forms`, leading dots, 255-character names, empty and oversized files
+  handled as documented by Microsoft; 60 characters reserved for site and library.
+- **Rename simulation** — extensions of accented names are preserved, folders are
+  never dropped, conflicts with compliant files are resolved.
+- **Security** — encrypted local database (existing data converted on first
+  launch), content security policy enabled.
+- **Project** — AGPL-3.0 license, automated tests and signed releases.
 
 ### v2.0.0 — Windows installer, signed auto-update & GitHub Releases channel
 

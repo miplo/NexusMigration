@@ -1,0 +1,71 @@
+# Compile, signe et publie la version : installateurs, signatures et latest.json.
+# Déclenchement : tag `v*`, ou relance manuelle (la version vient de tauri.conf.json).
+#
+# Secrets requis (Settings → Secrets and variables → Actions) :
+#   TAURI_SIGNING_PRIVATE_KEY           contenu de %USERPROFILE%\.tauri\nexus-updater.key
+#   TAURI_SIGNING_PRIVATE_KEY_PASSWORD  son mot de passe (à omettre s'il n'y en a pas)
+# Ce doit être la clé d'origine : les versions installées refusent toute autre signature.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: windows-latest
+    steps:
+      - name: Check signing key
+        shell: bash
+        env:
+          SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "::error::Secret TAURI_SIGNING_PRIVATE_KEY absent : rien n'est publie. Ajoutez-le (Settings > Secrets and variables > Actions), puis relancez ce workflow."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - run: npm ci
+
+      - name: Tests
+        shell: bash
+        run: |
+          npm run build
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
+
+      - name: Build, sign and publish
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: v__VERSION__
+          releaseName: "NexusMigration v__VERSION__"
+          releaseBody: |
+            Résultats corrigés et données protégées.
+
+            - Détection des données sensibles revue : noms avec « _ » ou « - », textes ANSI, contrôle des clés NIR et IBAN.
+            - Les dossiers ne sont plus comptés comme des fichiers ; seuls les doublons vérifiés sont signalés.
+            - Les données de santé ne sont plus jamais orientées vers la comptabilité.
+            - Extension des noms accentués préservée ; règles SharePoint corrigées.
+            - Base locale chiffrée.
+
+            **Relancez vos analyses : les résultats antérieurs étaient inexacts.**
+          releaseDraft: false
+          prerelease: false
+          includeUpdaterJson: true
