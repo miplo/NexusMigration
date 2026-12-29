@@ -1,4 +1,4 @@
-# NexusMigration — v2.1.0
+# NexusMigration — v2.1.1
 
 **NexusMigration** (by SYNÍR Studio) is a Windows desktop application
 (Tauri v2 · Rust · React 19 · TypeScript) dedicated to **auditing SMB file
@@ -150,8 +150,8 @@ npm run tauri build    # Windows executable / NSIS installer
   is verified against it before installation (`requireSignedVersion: true`
   also binds each artefact to the version announced by the channel).
   The **private key never lives in this repository** — it is kept outside
-  the repo (`%USERPROFILE%\.tauri\nexus-updater.key`) and must be backed up:
-  losing it breaks all future signed updates.
+  the repo (`%USERPROFILE%\.tauri\nexusmigration.key`) and must be backed up
+  together with its password: losing either breaks all future signed updates.
 - **Update channel (GitHub Releases)** — `plugins.updater.endpoints` points
   to `https://github.com/miplo/NexusMigration/releases/latest/download/latest.json`.
   The static manifest carries the Windows platform keys
@@ -169,8 +169,8 @@ npm run tauri build    # Windows executable / NSIS installer
 To publish a release: bump the version, commit, then push a `v<version>` tag.
 `.github/workflows/release.yml` tests, builds, signs and publishes the
 installers and `latest.json`. It needs the `TAURI_SIGNING_PRIVATE_KEY` (and
-`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) repository secrets, holding the original
-key: installed versions reject any other signature.
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) repository secrets, holding the key
+in use since v2.1.1: installed versions reject any other signature.
 
 Quality gates (spec §5):
 
@@ -193,6 +193,13 @@ reports are **not** encrypted. The database holds tables `sessions`, `scanned_fi
 [GNU AGPL-3.0](LICENSE).
 
 ## Release notes
+
+### v2.1.1 — New signing key
+
+- First published build of the v2.1.0 changes below (v2.1.0 was never released).
+- The updater signing key was replaced. **v2.0.0 installations reject this
+  update: run the v2.1.1 installer over them once** (data is kept). Automatic
+  updates work again from v2.1.1 onwards.
 
 ### v2.1.0 — Accurate results & encrypted database
 
