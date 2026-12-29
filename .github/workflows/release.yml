@@ -41,6 +41,12 @@ jobs:
 
       - run: npm ci
 
+      - name: Check key password and identity
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: node .github/scripts/check-signing.mjs
+
       # Shell par défaut (PowerShell), jamais bash : le Perl fourni avec Git Bash
       # est incomplet et ne peut pas configurer OpenSSL.
       - run: npm run build
