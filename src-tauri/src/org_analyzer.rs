@@ -203,7 +203,7 @@ fn is_catchall_segment(seg: &str) -> bool {
     const WORDS: &[&str] = &["divers", "vrac", "a trier", "\u{00e0} trier", "nouveau dossier", "temp", "sauvegarde", "backup", "archives", "old"];
     WORDS.iter().any(|w| lc == *w) || lc.starts_with("copie de")
 }
-// SHA-256 pur Rust (pas de d�pendance sha2 dans le projet).
+// SHA-256 pur Rust (pas de dépendance sha2 dans le projet).
 #[allow(dead_code)] // Vecteur de test connu ; le streaming disque utilise `Sha256State`.
 pub(crate) fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
@@ -370,7 +370,7 @@ fn parse_dt(s: &str) -> Option<DateTime<Utc>> {
 fn load_rows(conn: &Connection, sid: i64) -> Result<Vec<FileRow>, String> {
     let mut stmt = conn.prepare(
         "SELECT relative_path, name, size_bytes, modified_at, sensitivity_level \
-         FROM scanned_files WHERE session_id=?1").map_err(|e| e.to_string())?;
+         FROM scanned_files WHERE session_id=?1 AND attributes<>16").map_err(|e| e.to_string())?;
     let rows = stmt.query_map(params![sid], |r| Ok(FileRow {
         relative_path: r.get(0)?, name: r.get(1)?, size_bytes: r.get(2)?,
         modified_at: parse_dt(&r.get::<_, String>(3)?).unwrap_or_else(Utc::now),
@@ -504,30 +504,40 @@ fn analyze_rows_tail(sid: i64, source_path: &str, now: DateTime<Utc>, threshold_
     let mut groups = Vec::new();
     for ((name, size), mut paths) in dup_map {
         if paths.len() < 2 { continue; }
-        paths.sort();
-        let mut confirmed = false;
-        if size <= HASH_MAX_BYTES {
-            let mut hashes: HashMap<String, i64> = HashMap::new();
-            for p in &paths {
-                let fp = root.join(p.replace('/', std::path::MAIN_SEPARATOR_STR));
-                if fp.is_file() && let Some(h) = hash_file(&fp) { *hashes.entry(h).or_insert(0) += 1; }
-            }
-            confirmed = hashes.values().any(|c| *c >= 2);
-            if confirmed {
-                let max_same = hashes.values().copied().max().unwrap_or(0);
-                rot.confirmed_duplicate_groups += 1;
-                rot.confirmed_duplicate_wasted_bytes += (max_same - 1) * size;
+        // Copie conservée : la première qui ne part pas déjà en archive.
+        paths.sort_by(|a, b| is_obsolete.contains(a).cmp(&is_obsolete.contains(b)).then(a.cmp(b)));
+        // Même nom et même taille ne font qu'un soupçon : seul un contenu
+        // identique (SHA-256) fait un doublon, compté comme volume récupérable.
+        let mut by_hash: Vec<(String, Vec<String>)> = Vec::new();
+        let mut unverified: Vec<String> = Vec::new();
+        for p in paths {
+            let hash = if size <= HASH_MAX_BYTES { hash_file(&root.join(p.replace('/', std::path::MAIN_SEPARATOR_STR))) } else { None };
+            match hash {
+                Some(h) => match by_hash.iter_mut().find(|(known, _)| *known == h) {
+                    Some((_, same)) => same.push(p),
+                    None => by_hash.push((h, vec![p])),
+                },
+                None => unverified.push(p),
             }
         }
-        rot.duplicate_groups += 1;
-        rot.duplicate_files += paths.len() as i64;
-        rot.duplicate_wasted_bytes += (paths.len() as i64 - 1) * size;
-        groups.push(DuplicateGroup { file_name: name, size_bytes: size, count: paths.len() as i64, wasted_bytes: (paths.len() as i64 - 1) * size, confirmed, paths });
+        for (confirmed, paths) in by_hash.into_iter().map(|(_, p)| (true, p)).chain([(false, unverified)]) {
+            if paths.len() < 2 { continue; }
+            let count = paths.len() as i64;
+            let wasted_bytes = (count - 1) * size;
+            if confirmed {
+                rot.duplicate_groups += 1;
+                rot.duplicate_files += count;
+                rot.duplicate_wasted_bytes += wasted_bytes;
+            }
+            groups.push(DuplicateGroup { file_name: name.clone(), size_bytes: size, count, wasted_bytes, confirmed, paths });
+        }
     }
+    rot.confirmed_duplicate_groups = rot.duplicate_groups;
+    rot.confirmed_duplicate_wasted_bytes = rot.duplicate_wasted_bytes;
     emit_progress(progress, sid, OrgAnalysisStep::Duplicates, 70.0, total_files_all, total_files_all);
     groups.sort_by_key(|a| std::cmp::Reverse(a.wasted_bytes));
     let mut dup_extra = 0i64; let mut dup_extra_files = 0i64;
-    for g in &groups { for (i, p) in g.paths.iter().enumerate() {
+    for g in groups.iter().filter(|g| g.confirmed) { for (i, p) in g.paths.iter().enumerate() {
         if i > 0 && !is_trivial.contains(p) && !is_obsolete.contains(p) { dup_extra += g.size_bytes; dup_extra_files += 1; } } }
     rot.reclaimable_bytes = rot.trivial_bytes + rot.obsolete_bytes + dup_extra;
     rot.reclaimable_files = rot.trivial_files + rot.obsolete_files + dup_extra_files;
@@ -624,14 +634,26 @@ mod tests {
     }
     fn run(rows: &[FileRow]) -> OrgDiagnosticReport { analyze_rows(1, r"C:\nonexistent_src", rows, DEFAULT_OBSOLETE_DAYS, Utc::now(), None).unwrap() }
     #[test] fn doublons_sans_double_comptage() {
-        let rows = vec![row("a/doc.pdf", 100, 0, "internal"), row("b/doc.pdf", 100, 0, "internal"), row("c/doc.pdf", 100, 2000, "internal"), row("vide.txt", 0, 0, "internal")];
-        let r = run(&rows);
+        let dir = tempfile::tempdir().unwrap();
+        for d in ["a", "b", "c", "d"] { std::fs::create_dir(dir.path().join(d)).unwrap(); std::fs::write(dir.path().join(d).join("doc.pdf"), [if d == "d" { 2u8 } else { 1u8 }; 100]).unwrap(); }
+        // « d » a même nom et même taille, mais un autre contenu.
+        let rows = vec![row("a/doc.pdf", 100, 2000, "internal"), row("b/doc.pdf", 100, 0, "internal"), row("c/doc.pdf", 100, 0, "internal"), row("d/doc.pdf", 100, 0, "internal"), row("vide.txt", 0, 0, "internal")];
+        let r = analyze_rows(1, dir.path().to_str().unwrap(), &rows, DEFAULT_OBSOLETE_DAYS, Utc::now(), None).unwrap();
         assert_eq!(r.rot.duplicate_groups, 1);
         assert_eq!(r.rot.duplicate_wasted_bytes, 200);
         assert_eq!(r.rot.obsolete_files, 1);
         assert_eq!(r.rot.trivial_files, 1);
         assert_eq!(r.rot.reclaimable_bytes, 200);
-        assert_eq!(r.useful_size_bytes, 100);
+        assert_eq!(r.useful_size_bytes, 200);
+    }
+    #[test] fn doublons_non_verifies_non_recuperables() {
+        // Fichiers illisibles, ou trop gros pour être comparés.
+        for size in [100, HASH_MAX_BYTES + 1] {
+            let r = run(&[row("a/x.bin", size, 0, "internal"), row("b/x.bin", size, 0, "internal")]);
+            assert_eq!(r.rot.reclaimable_bytes, 0);
+            assert_eq!(r.duplicate_groups.len(), 1);
+            assert!(!r.duplicate_groups[0].confirmed);
+        }
     }
     #[test] fn obsolete_plus_5_ans() {
         let rows = vec![row("vieux.bin", 50, 2000, "internal"), row("recent.bin", 50, 10, "internal")];

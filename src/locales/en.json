@@ -81,7 +81,7 @@
     "internal": "Internal",
     "confidential": "Confidential",
     "restricted": "Restricted",
-    "note": "100% local detection: only categories are stored, never raw values."
+    "note": "100% local detection: only categories are stored, never raw values. Only light text files (.txt, .csv, .md, .xml, .json, .log) are read: PDF, Word and Excel files are assessed from their name and folder, not their content."
   },
   "status": {
     "pending": "Pending",
@@ -183,7 +183,7 @@
   },
   "releaseNotes": {
     "button": "Release notes",
-    "title": "Release notes — NexusMigrate v2.0.0",
+    "title": "Release notes — NexusMigrate v2.1.0",
     "loading": "Loading release notes…",
     "close": "Close"
   },
@@ -322,7 +322,7 @@
     "error": "Failed to generate the PDF report.",
     "page": "Page",
     "generatedAt": "Generated on",
-    "appVersion": "NexusMigration v2.0.0 — A4 landscape report",
+    "appVersion": "NexusMigration v2.1.0 — A4 landscape report",
     "historyTitle": "History",
     "auditTitle": "Audit",
     "orgTitle": "Diagnostics & Recommendations",
@@ -350,6 +350,6 @@
     "installed": "Update installed: restarting the application…",
     "installFailed": "Update installation failed. Please retry later.",
     "dismiss": "Later",
-    "notes": "v2.0.0 release notes"
+    "notes": "v2.1.0 release notes"
   }
 }

@@ -1,11 +1,7 @@
 //! Moteur de remédiation (Lot 2) — CDC §2 Module 3 : remplacement des
 //! caractères interdits par `_`, suppression des espaces/points finaux,
-//! préfixage des noms réservés et troncature intelligente préservant
-//! l'extension (chemin ≤ 400 caractères, joint par `/`).
-//!
-//! Noms réservés préfixés par `_` : CON, PRN, AUX, NUL, COM0-9, LPT0-9,
-//! `_vti_`, `desktop.ini`, `forms` — cohérent avec `AuditConfig` de
-//! `sharepoint_audit` (comparaison insensible à la casse, extension incluse).
+//! préfixage des noms réservés et troncature préservant l'extension et les
+//! dossiers. Les noms réservés et limites sont ceux de `sharepoint_audit`.
 //! Chemins cibles uniques au sein d'une session (suffixe `_1`, `_2`, …
 //! avant l'extension, comparaisons insensibles à la casse).
 //!
@@ -13,18 +9,17 @@
 //! (`is_regex = false`) sont appliquées, dans l'ordre `priority, id` ;
 //! les règles regex sont ignorées faute de dépendance `regex` au Lot 2.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::db::RenameRule;
+use crate::sharepoint_audit::{
+    is_reserved_name, MAX_SEGMENT_LENGTH, SHAREPOINT_MAX_PATH, TARGET_PREFIX_RESERVE, VTI,
+};
 
-/// Longueur maximale d'un chemin cible (CDC §3 Module 2 / `AuditConfig`).
-pub const MAX_PATH_LENGTH: usize = 400;
-
-const RESERVED_STEMS: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
-    "COM8", "COM9", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-    "_VTI_", "DESKTOP.INI", "FORMS",
-];
+/// Longueur maximale d'un chemin cible, hors site et bibliothèque.
+pub const MAX_PATH_LENGTH: usize = SHAREPOINT_MAX_PATH - TARGET_PREFIX_RESERVE;
+/// Longueur minimale conservée au nom d'un fichier avant de raccourcir ses dossiers.
+const MIN_FILE_STEM: usize = 8;
 
 /// Les 9 caractères officiellement interdits par Microsoft SharePoint Online
 /// (`&`, `#`, `%`, `{`, `}` sont autorisés) + caractères de contrôle.
@@ -53,200 +48,172 @@ fn apply_literal_rules(segment: &str, rules: &[RenameRule]) -> String {
     out
 }
 
-/// Nettoie UN segment : règles littérales → interdits en `_` → espaces/points
-/// de début/fin → vide = `_` → préfixe `_` si nom réservé.
-pub fn sanitize_segment(segment: &str, rules: &[RenameRule]) -> String {
+/// Nettoie UN segment : règles littérales → interdits en `_` → espaces de
+/// début, espaces/points de fin → vide = `_` → préfixe `_` si nom réservé.
+/// `at_root` : élément à la racine, où `forms` est également interdit.
+pub fn sanitize_segment(segment: &str, rules: &[RenameRule], at_root: bool) -> String {
     let with_rules = apply_literal_rules(segment, rules);
     let replaced: String = with_rules
         .chars()
         .map(|c| if is_forbidden(c) { '_' } else { c })
         .collect();
-    let trimmed = replaced
-        .trim_matches(|c| c == ' ' || c == '.')
-        .to_string();
-    let base = if trimmed.is_empty() { "_".to_string() } else { trimmed };
-    // Nom réservé : nom complet (ex. desktop.ini) OU radical avant extension
-    // (CON.txt, AUX.doc…) — comparaison insensible à la casse.
-    let stem = match base.rfind('.') {
-        Some(pos) if pos > 0 => &base[..pos],
-        _ => base.as_str(),
-    };
-    if RESERVED_STEMS
-        .iter()
-        .any(|r| r.eq_ignore_ascii_case(&base) || r.eq_ignore_ascii_case(stem))
-    {
-        format!("_{base}")
-    } else {
-        base
+    let trimmed = replaced.trim_start_matches(' ').trim_end_matches([' ', '.']);
+    let mut base = if trimmed.is_empty() { "_".to_string() } else { trimmed.to_string() };
+    // `_vti_` est interdit où qu'il soit : un préfixe ne suffirait pas.
+    // `to_ascii_lowercase` conserve les positions d'octets.
+    while let Some(pos) = base.to_ascii_lowercase().find(VTI) {
+        base.replace_range(pos + VTI.len() - 1..pos + VTI.len(), "-");
+    }
+    if is_reserved_name(&base, at_root) {
+        base.insert(0, '_');
+    }
+    shorten_name(&base, MAX_SEGMENT_LENGTH)
+}
+
+/// Sépare radical et extension (point inclus). Une « extension » de plus de
+/// 20 caractères n'en est pas une.
+fn split_extension(name: &str) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(pos) if pos > 0 && pos + 1 < name.len() && name[pos..].chars().count() <= 20 => {
+            name.split_at(pos)
+        }
+        _ => (name, ""),
     }
 }
 
-/// Nom du dernier segment (chemin cible) ou `None` si aucun segment.
-fn proposed_name_of(path: &str) -> Option<String> {
-    split_segments(path).last().cloned()
+/// Raccourcit un nom à `max` caractères en préservant son extension.
+fn shorten_name(name: &str, max: usize) -> String {
+    if name.chars().count() <= max {
+        return name.to_string();
+    }
+    let (stem, ext) = split_extension(name);
+    let ext_len = ext.chars().count();
+    let (stem, ext, room) = if max > ext_len { (stem, ext, max - ext_len) } else { (name, "", max.max(1)) };
+    let kept: String = stem.chars().take(room).collect();
+    let kept = kept.trim_end_matches([' ', '.']);
+    format!("{}{ext}", if kept.is_empty() { "_" } else { kept })
 }
 
-/// Tronque un chemin (segments joints par `/`) à ≤ `max_len` caractères en
-/// préservant l'extension du dernier segment. Réduit d'abord le dernier
-/// segment, puis enlève les segments intermédiaires (du plus haut niveau) ;
-/// en dernier recours, coupe le dernier segment au minimum (2 caractères).
+/// Raccourcit un chemin (segments joints par `/`) à `max_len` caractères.
+///
+/// Le nom du fichier est réduit en premier, extension préservée. S'il ne
+/// restait plus assez de place, les noms de dossiers les plus longs le sont
+/// ensuite. Aucun dossier n'est supprimé : le fichier ne change pas de place.
 pub fn truncate_path(path: &str, max_len: usize) -> String {
     if path.chars().count() <= max_len {
         return path.to_string();
     }
-    let mut segments = split_segments(path);
-    if segments.is_empty() {
+    let mut dirs = split_segments(path);
+    let Some(file) = dirs.pop() else {
         return String::new();
-    }
-    let overhead: usize = segments.len().saturating_sub(1);
-    let save_for_dirs = |segs: &[String]| -> usize {
-        segs[..segs.len().saturating_sub(1)]
-            .iter()
-            .map(|s| s.chars().count())
-            .sum::<usize>()
-            + segs.len().saturating_sub(1)
     };
-    let split_extension = |name: &str| -> (String, String) {
-        match name.rfind('.') {
-            Some(pos) if pos > 0 && pos + 1 < name.chars().count() => {
-                (name[..pos].to_string(), name[pos..].to_string())
+    let dirs_len = |dirs: &[String]| dirs.iter().map(|d| d.chars().count() + 1).sum::<usize>();
+    let minimum_file = split_extension(&file).1.chars().count() + MIN_FILE_STEM;
+    if dirs_len(&dirs) + minimum_file.min(file.chars().count()) > max_len {
+        let budget = max_len.saturating_sub(minimum_file.max(max_len.min(60) / 2));
+        while dirs_len(&dirs) > budget {
+            let Some(longest) = dirs.iter_mut().max_by_key(|d| d.chars().count()) else { break };
+            if longest.chars().count() <= 1 {
+                break;
             }
-            _ => (name.to_string(), String::new()),
+            longest.pop();
         }
-    };
-    let (stem, ext) = split_extension(&segments[segments.len() - 1]);
-    let ext_len = ext.chars().count();
-    let make = |segs: &[String], last: &str| -> String {
-        let mut v: Vec<&str> = segs[..segs.len().saturating_sub(1)].iter().map(String::as_str).collect();
-        v.push(last);
-        v.join("/")
-    };
-    // 1) Réduction du dernier segment seul.
-    let avail = max_len
-        .saturating_sub(save_for_dirs(&segments))
-        .saturating_sub(overhead.saturating_sub(save_for_dirs(&segments)));
-    let _ = avail;
-    let dir_len = {
-        let dirs = &segments[..segments.len() - 1];
-        if dirs.is_empty() {
-            0
-        } else {
-            dirs.iter().map(|s| s.chars().count()).sum::<usize>() + dirs.len()
-        }
-    };
-    if max_len > dir_len + ext_len {
-        let budget = max_len - dir_len - ext_len;
-        let new_stem: String = stem.chars().take(budget).collect();
-        let new_stem = new_stem
-            .trim_end_matches([' ', '.'])
-            .to_string();
-        let last = if new_stem.is_empty() {
-            format!("_{ext}")
-        } else {
-            format!("{new_stem}{ext}")
-        };
-        let idx = segments.len() - 1;
-        segments[idx] = last;
-        let joined = make(&segments, &segments[idx].clone());
-        if joined.chars().count() <= max_len {
-            return joined;
+        for d in &mut dirs {
+            let trimmed = d.trim_end_matches([' ', '.']);
+            *d = if trimmed.is_empty() { "_".to_string() } else { trimmed.to_string() };
         }
     }
-    // 2) Suppression des segments intermédiaires (du premier au dernier dossier).
-    while segments.len() > 1 {
-        segments.remove(0);
-        let dir_len = {
-            let dirs = &segments[..segments.len() - 1];
-            if dirs.is_empty() {
-                0
-            } else {
-                dirs.iter().map(|s| s.chars().count()).sum::<usize>() + dirs.len()
-            }
-        };
-        if max_len > dir_len + ext_len {
-            let budget = max_len.saturating_sub(dir_len + ext_len);
-            let new_stem: String = stem.chars().take(budget).collect();
-            let new_stem = new_stem.trim_end_matches([' ', '.']).to_string();
-            let last = if new_stem.is_empty() {
-                format!("_{ext}")
-            } else {
-                format!("{new_stem}{ext}")
-            };
-            let joined = make(&segments, &last);
-            if joined.chars().count() <= max_len {
-                return joined;
-            }
-        }
-    }
-    // 3) Dernier recours : segment unique.
-    let budget = max_len.saturating_sub(ext_len).max(2);
-    let new_stem: String = stem.chars().take(budget).collect();
-    let new_stem = if new_stem.is_empty() {
-        "_".to_string()
-    } else {
-        new_stem.trim_end_matches([' ', '.']).to_string()
-    };
-    let new_stem = if new_stem.is_empty() { "_".to_string() } else { new_stem };
-    format!("{new_stem}{ext}")
+    let file = shorten_name(&file, max_len.saturating_sub(dirs_len(&dirs)).max(1));
+    dirs.push(file);
+    dirs.join("/")
 }
 
 /// Insère le suffixe `_n` avant l'extension du dernier segment
-/// (`a/b.pdf` → `a/b_1.pdf` ; si > 400 car., tronque le radical).
+/// (`a/b.pdf` → `a/b_1.pdf`), en raccourcissant le radical si nécessaire.
 pub fn apply_collision_suffix(path: &str, n: u32) -> String {
     let mut segments = split_segments(path);
-    if segments.is_empty() {
+    let Some(last) = segments.pop() else {
         return path.to_string();
-    }
-    let last = segments.pop().unwrap_or_default();
-    let (stem, ext) = match last.rfind('.') {
-        Some(pos) if pos > 0 && pos + 1 < last.chars().count() => {
-            (last[..pos].to_string(), last[pos..].to_string())
-        }
-        _ => (last.clone(), String::new()),
     };
-    let suffix = format!("_{n}");
-    let suffix_len = suffix.chars().count() + ext.chars().count();
-    let current_total = path.chars().count();
-    let stem_chars: Vec<char> = stem.chars().collect();
-    let keep = if current_total + suffix.chars().count() <= MAX_PATH_LENGTH {
-        stem_chars.len()
-    } else {
-        MAX_PATH_LENGTH
-            .saturating_sub(current_total.saturating_sub(stem_chars.len()))
-            .saturating_sub(suffix_len)
-    };
-    let new_stem: String = stem_chars.iter().take(keep).collect();
-    let new_stem = new_stem.trim_end_matches([' ', '.']).to_string();
-    let new_stem = if new_stem.is_empty() { "_".to_string() } else { new_stem };
-    let new_last = format!("{new_stem}{suffix}{ext}");
-    let mut all = segments;
-    all.push(new_last);
-    all.join("/")
+    let (stem, ext) = split_extension(&last);
+    let suffix = format!("_{n}{ext}");
+    let dirs_len: usize = segments.iter().map(|d| d.chars().count() + 1).sum();
+    let room = MAX_PATH_LENGTH
+        .saturating_sub(dirs_len)
+        .min(MAX_SEGMENT_LENGTH)
+        .saturating_sub(suffix.chars().count())
+        .max(1);
+    let kept: String = stem.chars().take(room).collect();
+    let kept = kept.trim_end_matches([' ', '.']);
+    segments.push(format!("{}{suffix}", if kept.is_empty() { "_" } else { kept }));
+    segments.join("/")
 }
 
-/// Produit le chemin cible conforme pour un chemin relatif source.
-/// Sanitise chaque segment, tronque à 400 caractères si besoin.
-/// Retourne `(proposed_name, proposed_path)`.
-pub fn generate_proposed_path(
-    relative_path: &str,
-    rules: &[RenameRule],
-) -> (Option<String>, String) {
+/// Nettoie chaque segment d'un chemin, puis le raccourcit si besoin (sans
+/// résolution des collisions : voir [`plan_renames`]).
+#[cfg(test)]
+fn sanitize_path(relative_path: &str, rules: &[RenameRule]) -> String {
     let segments: Vec<String> = split_segments(relative_path)
         .iter()
-        .map(|s| sanitize_segment(s, rules))
+        .enumerate()
+        .map(|(i, s)| sanitize_segment(s, rules, i == 0))
         .collect();
-    let proposed_path = if segments.is_empty() {
-        "_".to_string()
-    } else {
-        let joined = segments.join("/");
-        if joined.chars().count() > MAX_PATH_LENGTH {
-            truncate_path(&joined, MAX_PATH_LENGTH)
-        } else {
-            joined
-        }
+    if segments.is_empty() {
+        return "_".to_string();
+    }
+    truncate_path(&segments.join("/"), MAX_PATH_LENGTH)
+}
+
+/// Élément scanné soumis au plan de renommage.
+#[derive(Debug, Clone)]
+pub struct PlanEntry {
+    pub relative_path: String,
+    pub is_dir: bool,
+}
+
+/// Calcule le chemin cible de **tous** les éléments d'une session, dans
+/// l'ordre reçu.
+///
+/// Les dossiers sont traités avant leur contenu, qui hérite de leur nouveau
+/// nom. Les éléments déjà conformes gardent leur nom : c'est l'autre fichier
+/// qui reçoit un suffixe, comparaison insensible à la casse.
+pub fn plan_renames(entries: &[PlanEntry], rules: &[RenameRule]) -> Vec<String> {
+    let split: Vec<Vec<String>> = entries.iter().map(|e| split_segments(&e.relative_path)).collect();
+    let own_name = |i: usize| -> String {
+        split[i].last().map_or_else(|| "_".to_string(), |n| sanitize_segment(n, rules, split[i].len() == 1))
     };
-    let proposed_name = proposed_name_of(&proposed_path);
-    (proposed_name, proposed_path)
+    let mut order: Vec<(usize, bool, usize)> = (0..entries.len())
+        .map(|i| (split[i].len(), split[i].last().is_none_or(|n| *n != own_name(i)), i))
+        .collect();
+    order.sort_unstable();
+
+    let mut new_dirs: HashMap<String, String> = HashMap::new();
+    let mut taken: HashSet<String> = HashSet::new();
+    let mut planned = vec![String::new(); entries.len()];
+    for (depth, _, i) in order {
+        let parent = split[i][..depth.saturating_sub(1)].join("/");
+        let new_parent = new_dirs.get(&parent).cloned().unwrap_or_else(|| {
+            split[i][..depth.saturating_sub(1)]
+                .iter()
+                .enumerate()
+                .map(|(level, s)| sanitize_segment(s, rules, level == 0))
+                .collect::<Vec<_>>()
+                .join("/")
+        });
+        let joined = if new_parent.is_empty() { own_name(i) } else { format!("{new_parent}/{}", own_name(i)) };
+        let wanted = truncate_path(&joined, MAX_PATH_LENGTH);
+        let mut candidate = wanted.clone();
+        let mut n = 1;
+        while !taken.insert(candidate.to_lowercase()) {
+            candidate = apply_collision_suffix(&wanted, n);
+            n += 1;
+        }
+        if entries[i].is_dir {
+            new_dirs.insert(split[i].join("/"), candidate.clone());
+        }
+        planned[i] = candidate;
+    }
+    planned
 }
 
 /// Normalise un chemin relatif : segments nettoyés de leurs séparateurs,
@@ -256,33 +223,12 @@ pub fn normalize_path(relative_path: &str) -> String {
     split_segments(relative_path).join("/")
 }
 
-/// Détecte et résout les collisions selon l'ordre des entrées.
-/// Seuls les chemins cibles en double (insensible à la casse) sont suffixés.
-pub fn resolve_collisions(paths: &mut [String]) {
-    let mut seen: HashSet<String> = HashSet::new();
-    for path in paths.iter_mut() {
-        let key = path.to_lowercase();
-        if seen.insert(key) {
-            continue;
-        }
-        let mut n: u32 = 1;
-        loop {
-            let candidate = apply_collision_suffix(path, n);
-            if seen.insert(candidate.to_lowercase()) {
-                *path = candidate;
-                break;
-            }
-            n += 1;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn remediate(path: &str) -> String {
-        generate_proposed_path(path, &[]).1
+        sanitize_path(path, &[])
     }
 
     #[test]
@@ -318,8 +264,12 @@ mod tests {
         assert_eq!(remediate("prn"), "_prn");
         assert_eq!(remediate("AUX.doc"), "_AUX.doc");
         assert_eq!(remediate("NUL"), "_NUL");
-        assert_eq!(remediate("_vti_ping"), "_vti_ping"); // préfixe _vti_ ≠ nom exact → inchangé
-        assert_eq!(remediate("_vti_"), "__vti_");
+        assert_eq!(remediate("_vti_ping"), "_vti-ping"); // interdit partout dans le nom
+        assert_eq!(remediate("a_VTI_b.txt"), "a_VTI-b.txt");
+        assert_eq!(remediate(".lock"), "_.lock");
+        assert_eq!(remediate("forms/x.txt"), "_forms/x.txt");
+        assert_eq!(remediate("a/forms/x.txt"), "a/forms/x.txt");
+        assert_eq!(remediate(".htaccess"), ".htaccess");
         assert_eq!(remediate("desktop.ini"), "_desktop.ini");
         assert_eq!(remediate("CON"), "_CON");
         assert_eq!(remediate(r"CON\Rapport.pdf"), "_CON/Rapport.pdf");
@@ -346,26 +296,59 @@ mod tests {
 
     #[test]
     fn collisions_suffixees_incrementalement() {
-        let mut paths = vec![
-            "Rapport*2026.pdf".to_string(),
-            "Rapport?2026.pdf".to_string(),
-            "Rapport:2026.pdf".to_string(),
-        ];
-        for p in &mut paths {
-            *p = remediate(p);
-        }
-        resolve_collisions(&mut paths);
         assert_eq!(
-            paths,
-            vec![
-                "Rapport_2026.pdf".to_string(),
-                "Rapport_2026_1.pdf".to_string(),
-                "Rapport_2026_2.pdf".to_string(),
-            ]
+            plan(&["Rapport*2026.pdf", "Rapport?2026.pdf", "Rapport:2026.pdf"]),
+            ["Rapport_2026.pdf", "Rapport_2026_1.pdf", "Rapport_2026_2.pdf"]
         );
-        // Sans collision, le chemin est inchangé.
         assert_eq!(apply_collision_suffix("dossier/rapport.pdf", 1), "dossier/rapport_1.pdf");
         assert_eq!(apply_collision_suffix("README", 1), "README_1");
+    }
+
+    /// Un chemin terminé par `/` désigne un dossier.
+    fn plan(paths: &[&str]) -> Vec<String> {
+        let entries: Vec<PlanEntry> = paths
+            .iter()
+            .map(|p| PlanEntry { relative_path: p.trim_end_matches('/').to_string(), is_dir: p.ends_with('/') })
+            .collect();
+        plan_renames(&entries, &[])
+    }
+
+    #[test]
+    fn extension_preservee_avec_accents() {
+        assert_eq!(
+            apply_collision_suffix("RH/évaluation été répétée.pdf", 1),
+            "RH/évaluation été répétée_1.pdf"
+        );
+        let long = format!("{}/{}.docx", "d".repeat(200), "é".repeat(250));
+        for path in [remediate(&long), apply_collision_suffix(&remediate(&long), 12)] {
+            assert!(path.ends_with(".docx"), "{path}");
+            assert!(path.chars().count() <= MAX_PATH_LENGTH);
+        }
+        assert_eq!(remediate(&format!("{}.pdf", "é".repeat(300))).chars().count(), MAX_SEGMENT_LENGTH);
+    }
+
+    #[test]
+    fn troncature_ne_deplace_pas_le_fichier() {
+        let path = remediate(&format!("{}/{}/{}/nom.docx", "a".repeat(150), "b".repeat(150), "c".repeat(150)));
+        assert!(path.chars().count() <= MAX_PATH_LENGTH);
+        let parts: Vec<&str> = path.split('/').collect();
+        assert_eq!(parts.len(), 4);
+        assert!(parts[0].starts_with('a') && parts[1].starts_with('b') && parts[2].starts_with('c'));
+        assert_eq!(parts[3], "nom.docx");
+    }
+
+    #[test]
+    fn collision_avec_un_fichier_conforme() {
+        // Quel que soit l'ordre, le fichier conforme garde son nom.
+        assert_eq!(plan(&[" doc.txt", "DOC.txt"]), ["doc_1.txt", "DOC.txt"]);
+    }
+
+    #[test]
+    fn contenu_suit_le_dossier_renomme() {
+        assert_eq!(
+            plan(&[" Dossier/", " Dossier/a.txt", "Dossier/", "Dossier/a.txt"]),
+            ["Dossier_1", "Dossier_1/a.txt", "Dossier", "Dossier/a.txt"]
+        );
     }
 
     #[test]
@@ -393,7 +376,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            generate_proposed_path("Mon Rapport 2026.pdf", &rules).1,
+            sanitize_path("Mon Rapport 2026.pdf", &rules),
             "Mon_Rapport_2026.pdf"
         );
     }

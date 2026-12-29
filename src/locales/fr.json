@@ -81,7 +81,7 @@
     "internal": "Interne",
     "confidential": "Confidentiel",
     "restricted": "Restreint",
-    "note": "Détection 100 % locale : seules les catégories sont-stockées, jamais les valeurs brutes."
+    "note": "Détection 100 % locale : seules les catégories sont enregistrées, jamais les valeurs. Seuls les fichiers texte légers (.txt, .csv, .md, .xml, .json, .log) sont lus : les PDF, Word et Excel sont évalués d'après leur nom et leur dossier, pas leur contenu."
   },
   "status": {
     "pending": "En attente",
@@ -183,7 +183,7 @@
   },
   "releaseNotes": {
     "button": "Notes de version",
-    "title": "Notes de version — NexusMigrate v2.0.0",
+    "title": "Notes de version — NexusMigrate v2.1.0",
     "loading": "Chargement des notes de version…",
     "close": "Fermer"
   },
@@ -322,7 +322,7 @@
     "error": "Échec de la génération du rapport PDF.",
     "page": "Page",
     "generatedAt": "Généré le",
-    "appVersion": "NexusMigration v2.0.0 — Rapport paysage A4",
+    "appVersion": "NexusMigration v2.1.0 — Rapport paysage A4",
     "historyTitle": "Historique",
     "auditTitle": "Audit",
     "orgTitle": "Diagnostic & Préconisations",
@@ -350,6 +350,6 @@
     "installed": "Mise à jour installée : redémarrage de l'application…",
     "installFailed": "Échec de l'installation de la mise à jour. Réessayez plus tard.",
     "dismiss": "Plus tard",
-    "notes": "Notes de version v2.0.0"
+    "notes": "Notes de version v2.1.0"
   }
 }

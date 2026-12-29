@@ -13,7 +13,7 @@
 //! déjà conformes (`ready`), sans proposition ou dont le chemin proposé
 //! est identique au chemin source sont ignorés (`Skipped`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -120,49 +120,57 @@ fn join_safe(base: &Path, relative: &str) -> Option<PathBuf> {
     Some(out)
 }
 
-/// Copie sans écrasement : `create_new(true)` échoue si la destination
-/// existe déjà (aucun écrasement silencieux).
-fn copy_without_overwrite(src: &Path, dst: &Path) -> io::Result<u64> {
+/// Copie sans écrasement : `create_new(true)` échoue si la destination existe
+/// déjà. Les dates d'origine sont conservées ; une copie interrompue est
+/// retirée plutôt que laissée incomplète.
+fn copy_without_overwrite(src: &Path, dst: &Path) -> io::Result<()> {
     let mut reader = fs::File::open(src)?;
+    let metadata = reader.metadata()?;
     let mut writer = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(dst)?;
-    let copied = io::copy(&mut reader, &mut writer)?;
-    writer.flush()?;
-    Ok(copied)
+    let result = (|| {
+        io::copy(&mut reader, &mut writer)?;
+        let mut times = fs::FileTimes::new().set_modified(metadata.modified()?);
+        if let Ok(accessed) = metadata.accessed() {
+            times = times.set_accessed(accessed);
+        }
+        #[cfg(windows)]
+        if let Ok(created) = metadata.created() {
+            use std::os::windows::fs::FileTimesExt as _;
+            times = times.set_created(created);
+        }
+        writer.set_times(times)?;
+        writer.sync_all()
+    })();
+    drop(writer);
+    if result.is_err() {
+        let _ = fs::remove_file(dst);
+    }
+    result
 }
 
-/// Exécute la copie/le renommage d'un fichier. Retourne `(statut, message)`.
-fn execute_one(
-    src: &Path,
-    dst: &Path,
-    mode: RemediationMode,
-) -> (RemediationStatus, Option<String>) {
-    if let Some(parent) = dst.parent()
-        && let Err(e) = fs::create_dir_all(parent)
+/// Copie un élément sous son nouveau chemin (un dossier est simplement créé).
+fn copy_one(src: &Path, dst: &Path) -> (RemediationStatus, Option<String>) {
+    let folder = if src.is_dir() { Some(dst) } else { dst.parent() };
+    if let Some(folder) = folder
+        && let Err(e) = fs::create_dir_all(folder)
     {
-        return (
-            RemediationStatus::Failed,
-            Some(format!("Création du dossier parent impossible : {e}")),
-        );
+        return (RemediationStatus::Failed, Some(format!("Création du dossier impossible : {e}")));
     }
-    match mode {
-        RemediationMode::Copy => match copy_without_overwrite(src, dst) {
-            Ok(_) => (RemediationStatus::Applied, None),
-            Err(e) => (
-                RemediationStatus::Failed,
-                Some(format!("Copie impossible : {e}")),
-            ),
-        },
-        RemediationMode::RenameInPlace => match fs::rename(src, dst) {
-            Ok(()) => (RemediationStatus::Applied, None),
-            Err(e) => (
-                RemediationStatus::Failed,
-                Some(format!("Renommage impossible : {e}")),
-            ),
-        },
+    if src.is_dir() {
+        return (RemediationStatus::Applied, None);
     }
+    match copy_without_overwrite(src, dst) {
+        Ok(()) => (RemediationStatus::Applied, None),
+        Err(e) => (RemediationStatus::Failed, Some(format!("Copie impossible : {e}"))),
+    }
+}
+
+/// Parent d'un chemin relatif normalisé (`a/b.pdf` → `a`, `b.pdf` → vide).
+fn parent_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(parent, _)| parent)
 }
 
 fn skipped_outcome(file: &ScannedFile, message: &str) -> RemediationOutcome {
@@ -222,6 +230,10 @@ fn log_entry(
 /// Applique les corrections d'une session selon `mode`, journalise chaque
 /// fichier traité et retourne le bilan.
 ///
+/// En renommage sur place, chaque élément ne change que son propre nom, des
+/// plus profonds vers la racine : un dossier n'est renommé qu'après son
+/// contenu, dont le chemin reste ainsi valable jusqu'au bout.
+///
 /// Règle anti-écrasement : toute destination déjà existante sur disque — ou
 /// déjà planifiée dans ce lot (comparaison insensible à la casse, Windows) —
 /// est refusée explicitement ; `fs::rename` ne peut donc jamais écraser un
@@ -251,7 +263,17 @@ pub fn apply_remediation_plan(
     let mut report = ApplyRemediationReport::default();
     let mut seen_destinations: HashSet<String> = HashSet::new();
 
-    for file in files {
+    let normalize = crate::remediator::normalize_path;
+    let renamed: HashMap<String, String> = files
+        .iter()
+        .filter_map(|f| Some((normalize(&f.relative_path), normalize(f.proposed_path.as_deref()?))))
+        .collect();
+    let mut ordered: Vec<&ScannedFile> = files.iter().collect();
+    if mode == RemediationMode::RenameInPlace {
+        ordered.sort_by_key(|f| std::cmp::Reverse(normalize(&f.relative_path).matches('/').count()));
+    }
+
+    for file in ordered {
         let outcome: RemediationOutcome = 'outcome: {
             if file.audit_status == Some(crate::db::AuditStatus::Ready) {
                 break 'outcome skipped_outcome(file, "Fichier déjà conforme (ready).");
@@ -272,13 +294,33 @@ pub fn apply_remediation_plan(
                 );
             }
 
-            let dst_base = match mode {
-                RemediationMode::Copy => target_dir.expect("validé ci-dessus"),
-                RemediationMode::RenameInPlace => source_root,
+            let source = normalize(&file.relative_path);
+            let proposed = normalize(proposed);
+            // Emplacement écrit pendant cette étape, puis emplacement définitif.
+            let (dst_base, step_path) = match mode {
+                RemediationMode::Copy => (target_dir.expect("validé ci-dessus"), proposed.clone()),
+                RemediationMode::RenameInPlace => {
+                    let old_parent = parent_of(&source);
+                    let new_parent = renamed.get(old_parent).map_or(old_parent, String::as_str);
+                    if parent_of(&proposed) != new_parent {
+                        break 'outcome failed_outcome(
+                            file,
+                            None,
+                            "Raccourcissement des dossiers impossible sur place : utiliser le mode copie.".to_string(),
+                        );
+                    }
+                    let name = proposed.rsplit('/').next().unwrap_or(&proposed);
+                    if source.rsplit('/').next() == Some(name) {
+                        break 'outcome skipped_outcome(file, "Nom conforme : seul son dossier parent est renommé.");
+                    }
+                    let step = if old_parent.is_empty() { name.to_string() } else { format!("{old_parent}/{name}") };
+                    (source_root, step)
+                }
             };
-            let (Some(src), Some(dst)) = (
-                join_safe(source_root, &file.relative_path),
-                join_safe(dst_base, proposed),
+            let (Some(src), Some(dst), Some(final_dst)) = (
+                join_safe(source_root, &source),
+                join_safe(dst_base, &step_path),
+                join_safe(dst_base, &proposed),
             ) else {
                 break 'outcome failed_outcome(
                     file,
@@ -295,7 +337,7 @@ pub fn apply_remediation_plan(
                     "Destination déjà planifiée dans ce lot (anti-collision).".to_string(),
                 );
             }
-            if dst.exists() {
+            if dst.exists() && !(mode == RemediationMode::Copy && src.is_dir() && dst.is_dir()) {
                 break 'outcome failed_outcome(
                     file,
                     Some(dst.display().to_string()),
@@ -313,12 +355,18 @@ pub fn apply_remediation_plan(
                 );
             }
 
-            let (status, message) = execute_one(&src, &dst, mode);
+            let (status, message) = match mode {
+                RemediationMode::Copy => copy_one(&src, &dst),
+                RemediationMode::RenameInPlace => match fs::rename(&src, &dst) {
+                    Ok(()) => (RemediationStatus::Applied, None),
+                    Err(e) => (RemediationStatus::Failed, Some(format!("Renommage impossible : {e}"))),
+                },
+            };
             RemediationOutcome {
                 file_id: file.id,
                 relative_path: file.relative_path.clone(),
                 proposed_path: file.proposed_path.clone(),
-                destination_path: Some(dst.display().to_string()),
+                destination_path: Some(final_dst.display().to_string()),
                 status,
                 message,
             }
@@ -589,8 +637,9 @@ mod tests {
 
         // Session inconnue et écriture impossible (répertoire inexistant).
         assert!(export_audit_csv_to_file(&conn, 999_999, out.path()).is_err());
-        let bad = Path::new("Z:\\dossier\\inexistant\\rapport.csv");
-        assert!(export_audit_csv_to_file(&conn, session_id, bad).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("inexistant").join("rapport.csv");
+        assert!(export_audit_csv_to_file(&conn, session_id, &bad).is_err());
     }
 
     #[test]
@@ -663,5 +712,39 @@ mod tests {
         assert_eq!(log.len(), 2);
         assert_eq!(log[0].status, RemediationStatus::Failed);
         assert_eq!(log[1].status, RemediationStatus::Applied);
+    }
+
+    #[test]
+    fn dossier_et_contenu_renommes_ensemble() {
+        for mode in [RemediationMode::RenameInPlace, RemediationMode::Copy] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("src");
+            let dst = dir.path().join("dst");
+            stdfs::create_dir_all(src.join("Vieux/Sous")).unwrap();
+            stdfs::write(src.join("Vieux/a.txt"), b"a").unwrap();
+            stdfs::write(src.join("Vieux/Sous/b_.txt"), b"b").unwrap();
+            let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+            stdfs::File::options().write(true).open(src.join("Vieux/a.txt")).unwrap().set_modified(old).unwrap();
+
+            let tmp = tempfile::NamedTempFile::new().unwrap();
+            let conn = init_db(tmp.path().to_str().unwrap()).unwrap();
+            let sid = create_session(&conn, "s", src.to_str().unwrap()).unwrap();
+            let files: Vec<ScannedFile> = [
+                ("Vieux", "Neuf"),
+                ("Vieux/Sous", "Neuf/Sous"),
+                ("Vieux/a.txt", "Neuf/a.txt"),
+                ("Vieux/Sous/b_.txt", "Neuf/Sous/b.txt"),
+            ]
+            .iter()
+            .map(|(from, to)| ScannedFile { id: seed(&conn, sid, from, Some(to)), ..scanned_file(sid, from, Some(to)) })
+            .collect();
+            let target = (mode == RemediationMode::Copy).then_some(dst.as_path());
+            let report = apply_remediation_plan(Some(&conn), None, sid, &src, mode, target, &files).unwrap();
+            assert_eq!(report.failed_count, 0, "{mode:?} : {:?}", report.outcomes);
+            let root = target.unwrap_or(&src);
+            assert_eq!(stdfs::read(root.join("Neuf/Sous/b.txt")).unwrap(), b"b");
+            assert_eq!(stdfs::metadata(root.join("Neuf/a.txt")).unwrap().modified().unwrap(), old);
+            assert_eq!(src.join("Vieux").exists(), mode == RemediationMode::Copy);
+        }
     }
 }

@@ -4,9 +4,11 @@ mod org_analyzer;
 mod projector;
 mod remediation_exec;
 mod remediator;
+mod secure_db;
 mod sharepoint_audit;
 mod smb_scanner;
 mod structure_prescan;
+mod text_match;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -147,6 +149,7 @@ fn map_compliance_status(status: ComplianceStatus) -> DbAuditStatus {
         ComplianceStatus::EmptyFile => DbAuditStatus::EmptyFile,
         ComplianceStatus::ReservedName => DbAuditStatus::ReservedName,
         ComplianceStatus::InvalidChars => DbAuditStatus::InvalidChars,
+        ComplianceStatus::MaxSizeExceeded => DbAuditStatus::MaxSizeExceeded,
     }
 }
 
@@ -232,13 +235,19 @@ fn flush_batch(
     let mut sensitive_found: u64 = 0;
     for item in batch {
         // `check_file` est synchrone et sans I/O : sûr sous le verrou DB (lot borné).
-        let audit = sharepoint_audit::check_file(&item.path, audit_config);
+        // Chemin relatif : celui du poste ou du serveur n'existera pas dans SharePoint.
+        let audit = sharepoint_audit::check_file(std::path::Path::new(&item.relative_path), audit_config);
         let (audited, audit_error) = match audit {
-            Ok(result) => (Some(result), None),
+            Ok(mut result) => {
+                if !item.is_dir {
+                    sharepoint_audit::check_size(&mut result, item.size_bytes, audit_config);
+                }
+                (Some(result), None)
+            }
             Err(e) => (None, Some(e.to_string())),
         };
         let dlp = crate::dlp_scanner::classify_file(&item.path, &item.relative_path, item.size_bytes);
-        if dlp.level.rank() >= db::SensitivityLevel::Confidential.rank() {
+        if !item.is_dir && dlp.level.rank() >= db::SensitivityLevel::Confidential.rank() {
             sensitive_found += 1;
         }
         let mut file = to_scanned_file(item, session_id);
@@ -649,10 +658,8 @@ fn write_pdf_report(
 /// interdits sous Windows (`\ / : * ? " < > |`) et les contrôles par `-`,
 /// et force l'extension `.pdf`.
 fn sanitize_pdf_file_name(file_name: &str) -> String {
-    let base = std::path::Path::new(file_name)
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    // Les deux séparateurs, quelle que soit la plateforme.
+    let base = file_name.rsplit(['/', '\\']).next().unwrap_or_default();
     let cleaned: String = base
         .chars()
         .map(|c| {
@@ -855,13 +862,16 @@ fn preview_remediation(
     let files = db::list_files_to_remediate(&conn, id)
         .map_err(|e| format!("Échec fichiers à corriger (session {id}) : {e}"))?;
 
-    let mut proposed_paths: Vec<String> = Vec::with_capacity(files.len());
-    for file in &files {
-        proposed_paths.push(remediator::generate_proposed_path(&file.relative_path, &rules).1);
-    }
-    remediator::resolve_collisions(&mut proposed_paths);
-
-    let file_ids: Vec<i64> = files.iter().map(|f| f.id).collect();
+    // Le plan porte sur toute la session : un nom corrigé ne doit pas entrer en
+    // conflit avec un fichier déjà conforme.
+    let (entry_ids, entries): (Vec<i64>, Vec<remediator::PlanEntry>) = db::list_plan_entries(&conn, id)
+        .map_err(|e| format!("Échec éléments de la session {id} : {e}"))?
+        .into_iter()
+        .unzip();
+    let mut planned: std::collections::HashMap<i64, String> =
+        entry_ids.into_iter().zip(remediator::plan_renames(&entries, &rules)).collect();
+    let (file_ids, proposed_paths): (Vec<i64>, Vec<String>) =
+        files.iter().filter_map(|f| planned.remove(&f.id).map(|p| (f.id, p))).unzip();
     let mut committed = false;
     {
         if let Ok(tx) = conn.transaction() {
@@ -1360,11 +1370,7 @@ pub fn run() {
             let app_data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&app_data_dir)?;
             let db_path = app_data_dir.join(DB_FILE_NAME);
-            let db_path_str = db_path
-                .to_str()
-                .ok_or_else(|| format!("Chemin de base invalide : {}", db_path.display()))?;
-            let mut conn = db::init_db(db_path_str)
-                .map_err(|e| format!("Échec initialisation DB ({}): {e}", db_path.display()))?;
+            let mut conn = secure_db::open(&db_path)?;
             // Résilience v1.2.0 : purge transactionnelle des sessions
             // interrompues (coupure réseau, fermeture brutale, plantage)
             // avant tout usage de la base. Un échec de récupération est
@@ -1500,5 +1506,30 @@ mod tests {
         assert!(write_pdf_report(Some(&downloads), None, None, "r.pdf", "!!! pas du base64 !!!").is_err());
         assert!(write_pdf_report(Some(&downloads), None, None, "r.pdf", "").is_err());
         assert!(write_pdf_report(None, None, None, "r.pdf", &b64(b"%PDF-x")).is_err());
+    }
+
+    #[test]
+    fn lot_audite_sur_le_chemin_relatif() {
+        let dir = tempfile::tempdir().unwrap();
+        // Racine au nom non conforme et contenu conforme.
+        let root = dir.path().join(" partage_vti_");
+        std::fs::create_dir_all(root.join("A")).unwrap();
+        std::fs::write(root.join("A/ok.txt"), b"x").unwrap();
+        std::fs::write(root.join("A/vide.txt"), b"").unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let items = runtime.block_on(SmbScanner::new(ScanOptions::default()).scan(&root)).unwrap();
+        let conn = db::init_db(":memory:").unwrap();
+        let sid = db::create_session(&conn, "s", root.to_str().unwrap()).unwrap();
+        let conn = Mutex::new(conn);
+        flush_batch(&conn, sid, &AuditConfig::default(), &items).unwrap();
+        let conn = conn.into_inner().unwrap();
+        let status = |p: &str| -> String {
+            conn.query_row("SELECT audit_status FROM scanned_files WHERE relative_path = ?1", [p], |r| r.get(0)).unwrap()
+        };
+        assert_eq!((status("A").as_str(), status("A/ok.txt").as_str(), status("A/vide.txt").as_str()), ("ready", "ready", "empty_file"));
+        // Trois éléments en base, mais deux fichiers seulement dans le diagnostic.
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1000);
+        let report = org_analyzer::analyze_session_organization(&conn, &sid.to_string(), &tx).unwrap();
+        assert_eq!((report.total_files, report.rot.trivial_files), (2, 1));
     }
 }

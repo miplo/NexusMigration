@@ -2,6 +2,37 @@ use serde::{Deserialize, Serialize};
 use std::path::{Component, Path};
 use thiserror::Error;
 
+/// Limite de SharePoint Online sur le chemin complet décodé.
+pub const SHAREPOINT_MAX_PATH: usize = 400;
+/// Part réservée au site et à la bibliothèque (`sites/<site>/<bibliothèque>/`),
+/// inconnus au moment de l'audit mais comptés par SharePoint.
+pub const TARGET_PREFIX_RESERVE: usize = 60;
+/// Longueur maximale d'un nom de fichier ou de dossier.
+pub const MAX_SEGMENT_LENGTH: usize = 255;
+
+/// Noms de périphériques Windows : interdits aussi suivis d'une extension (`CON.txt`).
+const DEVICE_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+    "COM8", "COM9", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+/// Chaîne interdite à tout endroit d'un nom.
+pub const VTI: &str = "_vti_";
+
+/// Nom refusé par SharePoint Online. `at_root` : élément placé à la racine de
+/// la bibliothèque, seul endroit où `forms` est interdit.
+pub fn is_reserved_name(segment: &str, at_root: bool) -> bool {
+    let lower = segment.to_lowercase();
+    let stem = match segment.rfind('.') {
+        Some(pos) if pos > 0 => &segment[..pos],
+        _ => segment,
+    };
+    DEVICE_NAMES.iter().any(|d| d.eq_ignore_ascii_case(segment) || d.eq_ignore_ascii_case(stem))
+        || matches!(lower.as_str(), ".lock" | "desktop.ini")
+        || lower.starts_with("~$")
+        || lower.contains(VTI)
+        || (at_root && lower == "forms")
+}
+
 #[derive(Debug, Error)]
 // Variantes réservées aux règles d'audit des lots suivants (taille, fichiers vides…).
 #[allow(dead_code)]
@@ -29,6 +60,7 @@ pub enum ComplianceStatus {
     EmptyFile,
     ReservedName,
     InvalidChars,
+    MaxSizeExceeded,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,54 +111,43 @@ pub struct AuditConfig {
     pub max_path_length: usize,
     pub max_file_size_bytes: u64,
     pub forbidden_chars: Vec<char>,
-    pub reserved_names: Vec<String>,
 }
 
 impl Default for AuditConfig {
     fn default() -> Self {
         Self {
-            max_path_length: 400,
+            max_path_length: SHAREPOINT_MAX_PATH - TARGET_PREFIX_RESERVE,
             max_file_size_bytes: 250 * 1024 * 1024 * 1024,
             // Les 9 caractères officiellement interdits par Microsoft
             // SharePoint Online (`&`, `#`, `%`, `{`, `}` sont autorisés).
             forbidden_chars: vec!['"', '*', ':', '<', '>', '?', '/', '\\', '|'],
-            reserved_names: vec![
-                "CON",
-                "PRN",
-                "AUX",
-                "NUL",
-                "COM0",
-                "COM1",
-                "COM2",
-                "COM3",
-                "COM4",
-                "COM5",
-                "COM6",
-                "COM7",
-                "COM8",
-                "COM9",
-                "LPT0",
-                "LPT1",
-                "LPT2",
-                "LPT3",
-                "LPT4",
-                "LPT5",
-                "LPT6",
-                "LPT7",
-                "LPT8",
-                "LPT9",
-                "_vti_",
-                "desktop.ini",
-                "forms",
-            ]
-            .iter()
-            .map(|s| s.to_string())
-            .collect(),
         }
     }
 }
 
-/// Point d'entrée d'audit pour un seul fichier (squelette typé)
+/// Contrôle la taille d'un fichier (jamais d'un dossier) et complète son audit.
+pub fn check_size(result: &mut AuditResult, size_bytes: u64, config: &AuditConfig) {
+    result.size_bytes = size_bytes;
+    let (issue_type, severity, message, status) = if size_bytes == 0 {
+        (AuditIssueType::EmptyFile, IssueSeverity::Info, "File is empty (0 byte)".to_string(), ComplianceStatus::EmptyFile)
+    } else if size_bytes > config.max_file_size_bytes {
+        (
+            AuditIssueType::MaxSizeExceeded,
+            IssueSeverity::Error,
+            format!("File size {size_bytes} exceeds SharePoint maximum of {} bytes", config.max_file_size_bytes),
+            ComplianceStatus::MaxSizeExceeded,
+        )
+    } else {
+        return;
+    };
+    result.issues.push(AuditIssue { issue_type, severity, message, suggestion: None });
+    if result.status == ComplianceStatus::Ready {
+        result.status = status;
+    }
+}
+
+/// Audite les noms d'un chemin **relatif à la racine analysée** : le chemin du
+/// poste ou du serveur n'existera pas dans SharePoint.
 pub fn check_file(path: &Path, config: &AuditConfig) -> Result<AuditResult, AuditError> {
     let path_str = path.to_string_lossy().to_string();
     let name = path
@@ -155,7 +176,7 @@ pub fn check_file(path: &Path, config: &AuditConfig) -> Result<AuditResult, Audi
         .filter(|s| !s.is_empty())
         .collect();
 
-    for segment in &segments {
+    for (index, segment) in segments.iter().enumerate() {
         for c in segment.chars() {
             if c.is_control() || config.forbidden_chars.contains(&c) {
                 issues.push(AuditIssue {
@@ -177,15 +198,7 @@ pub fn check_file(path: &Path, config: &AuditConfig) -> Result<AuditResult, Audi
                 status = ComplianceStatus::InvalidChars;
             }
         }
-        // Nom réservé : nom complet (`desktop.ini`) OU radical avant extension
-        // (`CON.txt`) — Windows réserve le radical, comparaison insensible à la casse.
-        let stem = match segment.rfind('.') {
-            Some(pos) if pos > 0 => &segment[..pos],
-            _ => segment.as_str(),
-        };
-        if config.reserved_names.iter().any(|r| {
-            r.eq_ignore_ascii_case(segment) || r.eq_ignore_ascii_case(stem)
-        }) {
+        if is_reserved_name(segment, index == 0) {
             issues.push(AuditIssue {
                 issue_type: AuditIssueType::ReservedName,
                 severity: IssueSeverity::Critical,
@@ -198,20 +211,34 @@ pub fn check_file(path: &Path, config: &AuditConfig) -> Result<AuditResult, Audi
             status = ComplianceStatus::ReservedName;
         }
 
-        // Espaces/points en début ou fin de segment : interdits par SharePoint,
+        let segment_len = segment.chars().count();
+        if segment_len > MAX_SEGMENT_LENGTH {
+            issues.push(AuditIssue {
+                issue_type: AuditIssueType::PathTooLong,
+                severity: IssueSeverity::Error,
+                message: format!("Name length {segment_len} exceeds maximum of {MAX_SEGMENT_LENGTH} characters"),
+                suggestion: Some(format!("Shorten the name to {MAX_SEGMENT_LENGTH} characters")),
+            });
+            if status == ComplianceStatus::Ready {
+                status = ComplianceStatus::PathTooLong;
+            }
+        }
+
+        // Le point initial (`.gitignore`) est accepté par SharePoint.
+        // Espaces en début, espaces/points en fin de segment : interdits par SharePoint,
         // corrigibles par le remediator (`NameCorrected`, jamais bloquant).
-        let starts_space_or_dot = segment.starts_with([' ', '.']);
+        let starts_space = segment.starts_with(' ');
         let ends_space = segment.ends_with(' ');
         let ends_dot = segment.ends_with('.');
-        if starts_space_or_dot {
+        if starts_space {
             issues.push(AuditIssue {
                 issue_type: AuditIssueType::LeadingSpaces,
                 severity: IssueSeverity::Warning,
                 message: format!(
-                    "Name segment '{}' starts with a space or a dot",
+                    "Name segment '{}' starts with a space",
                     segment
                 ),
-                suggestion: Some("Remove leading spaces/dots".to_string()),
+                suggestion: Some("Remove leading spaces".to_string()),
             });
             if status == ComplianceStatus::Ready {
                 status = ComplianceStatus::NameCorrected;
@@ -249,8 +276,8 @@ pub fn check_file(path: &Path, config: &AuditConfig) -> Result<AuditResult, Audi
             issue_type: AuditIssueType::PathTooLong,
             severity: IssueSeverity::Error,
             message: format!(
-                "Path length {} exceeds SharePoint maximum of {} characters",
-                normalized_len, config.max_path_length
+                "Path length {} exceeds {} characters ({} SharePoint maximum, minus {} reserved for the site and library)",
+                normalized_len, config.max_path_length, SHAREPOINT_MAX_PATH, TARGET_PREFIX_RESERVE
             ),
             suggestion: Some(format!(
                 "Truncate path to fit {} characters",
@@ -378,7 +405,6 @@ mod tests {
     fn espaces_et_points_de_bord_segment_signales_sans_bloquer() {
         let cases: Vec<(PathBuf, AuditIssueType)> = vec![
             (PathBuf::from(" rapport.pdf"), AuditIssueType::LeadingSpaces),
-            (PathBuf::from(".rapport.pdf"), AuditIssueType::LeadingSpaces),
             (PathBuf::from("rapport.pdf "), AuditIssueType::TrailingSpaces),
             (PathBuf::from("rapport.pdf."), AuditIssueType::TrailingDots),
         ];
@@ -440,5 +466,38 @@ mod tests {
             result.issues
         );
     }
-}
 
+    #[test]
+    fn regles_microsoft_precises() {
+        let status = |p: &str| check_file(&PathBuf::from(p), &AuditConfig::default()).unwrap().status;
+        for p in [".lock", "a/x_VTI_y.txt", "~$doc.docx", "Forms", "a/desktop.ini"] {
+            assert_eq!(status(p), ComplianceStatus::ReservedName, "{p}");
+        }
+        // `forms` n'est interdit qu'à la racine ; le point initial est admis.
+        for p in ["projet/forms/x.pdf", "forms.docx", ".gitignore", ".htaccess"] {
+            assert_eq!(status(p), ComplianceStatus::Ready, "{p}");
+        }
+        assert_eq!(status(&"x".repeat(255)), ComplianceStatus::Ready);
+        assert_eq!(status(&"x".repeat(256)), ComplianceStatus::PathTooLong);
+        // 340 caractères utiles : 400 moins la place du site et de la bibliothèque.
+        assert_eq!(status(&format!("{}/{}", "a".repeat(170), "b".repeat(169))), ComplianceStatus::Ready);
+        assert_eq!(status(&format!("{}/{}", "a".repeat(170), "b".repeat(170))), ComplianceStatus::PathTooLong);
+    }
+
+    #[test]
+    fn taille_controlee() {
+        let config = AuditConfig::default();
+        let audit = |name: &str, size| {
+            let mut r = check_file(&PathBuf::from(name), &config).unwrap();
+            check_size(&mut r, size, &config);
+            r
+        };
+        assert_eq!(audit("a.txt", 1).status, ComplianceStatus::Ready);
+        assert_eq!(audit("a.txt", 0).status, ComplianceStatus::EmptyFile);
+        assert_eq!(audit("a.iso", config.max_file_size_bytes + 1).status, ComplianceStatus::MaxSizeExceeded);
+        // Un défaut de nom prime, mais l'anomalie de taille reste signalée.
+        let both = audit("CON.txt", 0);
+        assert_eq!(both.status, ComplianceStatus::ReservedName);
+        assert_eq!(both.issues.len(), 2);
+    }
+}

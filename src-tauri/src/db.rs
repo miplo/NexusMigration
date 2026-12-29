@@ -256,16 +256,59 @@ pub struct SharePointMapping {
     pub created_at: DateTime<Utc>,
 }
 
+#[cfg(test)]
 pub fn init_db(db_path: &str) -> DbResult<Connection> {
     let conn = Connection::open(db_path)?;
+    prepare(&conn)?;
+    Ok(conn)
+}
+
+/// Crée ou met à niveau le schéma d'une base déjà ouverte (et déverrouillée).
+pub fn prepare(conn: &Connection) -> DbResult<()> {
     // Active l'application des clés étrangères (ON DELETE CASCADE du schéma)
     // pour garantir l'intégrité référentielle sur toutes les connexions.
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     conn.execute_batch(MIGRATIONS)?;
-    ensure_sensitivity_columns(&conn)?;
-    ensure_projection_columns(&conn)?;
-    seed_default_classification_rules(&conn)?;
-    Ok(conn)
+    ensure_sensitivity_columns(conn)?;
+    ensure_projection_columns(conn)?;
+    seed_default_classification_rules(conn)?;
+    discard_outdated_reports(conn)
+}
+
+/// Version des règles de calcul des rapports enregistrés.
+const REPORTS_VERSION: i64 = 1;
+
+/// Les diagnostics et projections calculés avant la v2.1.0 comptaient les
+/// dossiers comme des fichiers et confondaient certains doublons : ils sont
+/// retirés, pour être recalculés à la demande. Sessions, fichiers et matrice
+/// de classification sont conservés.
+fn discard_outdated_reports(conn: &Connection) -> DbResult<()> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version >= REPORTS_VERSION {
+        return Ok(());
+    }
+    conn.execute_batch(&format!(
+        "BEGIN;
+         DELETE FROM session_reports;
+         UPDATE scanned_files SET projected_site = NULL, projected_library = NULL,
+             projected_path = NULL, projection_action = NULL, projection_reason = NULL;
+         PRAGMA user_version = {REPORTS_VERSION};
+         COMMIT;"
+    ))?;
+    Ok(())
+}
+
+/// Chemin et nature de tous les éléments d'une session, conformes ou non.
+pub fn list_plan_entries(conn: &Connection, session_id: i64) -> DbResult<Vec<(i64, crate::remediator::PlanEntry)>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, relative_path, attributes = 16 FROM scanned_files WHERE session_id = ?1 ORDER BY id",
+    )?;
+    let rows = stmt
+        .query_map(params![session_id], |r| {
+            Ok((r.get(0)?, crate::remediator::PlanEntry { relative_path: r.get(1)?, is_dir: r.get(2)? }))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
 }
 
 /// Migration sûre : ajoute les colonnes DLP si absentes sur une base existante.
@@ -970,7 +1013,7 @@ pub fn list_sensitive_files(conn: &Connection, session_id: i64) -> DbResult<Vec<
                 audit_status, audit_details, proposed_name, proposed_path,
                 sensitivity_level, sensitivity_reasons
          FROM scanned_files
-         WHERE session_id = ?1 AND sensitivity_level IN ('confidential', 'restricted')
+         WHERE session_id = ?1 AND sensitivity_level IN ('confidential', 'restricted') AND attributes <> 16
          ORDER BY CASE sensitivity_level WHEN 'restricted' THEN 0 ELSE 1 END, relative_path",
     )?;
     let files: Vec<ScannedFile> = stmt.query_map(params![session_id], map_row_to_scanned_file)?.collect::<Result<Vec<_>, _>>()?;
@@ -1071,12 +1114,13 @@ pub struct ProjectionFileRow {
     pub size_bytes: i64,
     pub modified_at: DateTime<Utc>,
     pub sensitivity_level: SensitivityLevel,
+    pub sensitivity_reasons: Option<String>,
 }
 
 /// Tous les fichiers d'une session, pour le moteur de projection.
 pub fn list_files_for_projection(conn: &Connection, session_id: i64) -> DbResult<Vec<ProjectionFileRow>> {
     let mut stmt = conn.prepare(
-        "SELECT id, relative_path, name, size_bytes, modified_at, sensitivity_level FROM scanned_files WHERE session_id = ?1 ORDER BY id",
+        "SELECT id, relative_path, name, size_bytes, modified_at, sensitivity_level, sensitivity_reasons FROM scanned_files WHERE session_id = ?1 AND attributes <> 16 ORDER BY id",
     )?;
     let rows = stmt.query_map(params![session_id], |row| {
         Ok(ProjectionFileRow {
@@ -1086,6 +1130,7 @@ pub fn list_files_for_projection(conn: &Connection, session_id: i64) -> DbResult
             size_bytes: row.get(3)?,
             modified_at: parse_datetime(&row.get::<_, String>(4)?).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
             sensitivity_level: parse_sensitivity_level(&row.get::<_, String>(5).unwrap_or_else(|_| "internal".into())),
+            sensitivity_reasons: row.get(6)?,
         })
     })?.collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
@@ -1278,7 +1323,7 @@ pub fn get_target_migration_rows(conn: &Connection, session_id: i64) -> DbResult
         return Err(DbError::Migration(format!("Session introuvable : {session_id}")));
     }
     let mut stmt = conn.prepare(
-        "SELECT relative_path, projected_site, projected_library, projected_path, projection_action, sensitivity_level, projection_reason FROM scanned_files WHERE session_id = ?1 ORDER BY relative_path",
+        "SELECT relative_path, projected_site, projected_library, projected_path, projection_action, sensitivity_level, projection_reason FROM scanned_files WHERE session_id = ?1 AND attributes <> 16 ORDER BY relative_path",
     )?;
     let rows = stmt.query_map(params![session_id], |row| {
         Ok(TargetMigrationRow {

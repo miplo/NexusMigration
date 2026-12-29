@@ -217,6 +217,11 @@ fn is_hidden_name(name: &str) -> bool {
     name.starts_with('.') && name != "." && name != ".."
 }
 
+/// Élément caché : nom en `.` ou attribut Windows.
+pub fn is_hidden_entry(name: &str, metadata: Option<&std::fs::Metadata>) -> bool {
+    is_hidden_name(name) || metadata.is_some_and(|m| windows_attrs(m).0)
+}
+
 #[cfg(windows)]
 fn windows_attrs(m: &std::fs::Metadata) -> (bool, bool) {
     use std::os::windows::fs::MetadataExt;
@@ -281,7 +286,9 @@ fn scan_blocking(
     let mut items: Vec<ScannedItem> = Vec::new();
     let mut stats = ScanStats::default();
     let mut last_emit = Instant::now();
-    for entry in walker {
+    // `while let` et non `for` : `skip_current_dir` évite de descendre dans un
+    // dossier exclu ou caché (`.git`…), dont le contenu serait sinon analysé.
+    while let Some(entry) = walker.next() {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
@@ -309,12 +316,19 @@ fn scan_blocking(
         }
         if matches_exclude(&name, &options.exclude_patterns) {
             stats.excluded += 1;
+            if is_dir {
+                walker.skip_current_dir();
+            }
             continue;
         }
+        #[cfg_attr(not(windows), allow(unused_variables))]
         let (win_hidden, win_readonly) = windows_attrs(&metadata);
         let is_hidden = win_hidden || is_hidden_name(&name);
-        if is_hidden && !options.include_hidden && !is_dir {
+        if is_hidden && !options.include_hidden {
             stats.excluded += 1;
+            if is_dir {
+                walker.skip_current_dir();
+            }
             continue;
         }
         #[cfg(windows)]
@@ -348,10 +362,12 @@ fn scan_blocking(
             is_readonly,
         };
         // Streaming : envoi immédiat (backpressure) — le consommateur (lib.rs) persiste/audite au fil de l'eau.
+        // Rien n'est alors conservé en mémoire ici.
         if let Some(tx) = &item_tx {
-            let _ = tx.blocking_send(item.clone());
+            let _ = tx.blocking_send(item);
+        } else {
+            items.push(item);
         }
-        items.push(item);
         let scanned = stats.scanned_files + stats.scanned_dirs;
         if let Some(tx) = &progress_tx
             && (scanned % PROGRESS_EVERY_FILES == 0
@@ -469,6 +485,17 @@ mod tests {
             assert_eq!(stats.total_size_bytes, 7);
         });
     }
+
+    #[test]
+    fn dossiers_caches_et_exclus_non_parcourus() {
+        let dir = tempfile::tempdir().unwrap();
+        for d in [".git/objects", "x.tmp/y", "A/B"] {
+            fs::create_dir_all(dir.path().join(d)).unwrap();
+            fs::write(dir.path().join(d).join("f.txt"), b"1").unwrap();
+        }
+        let items = block_on(SmbScanner::new(ScanOptions::default()).scan(dir.path())).unwrap();
+        let mut paths: Vec<_> = items.iter().map(|i| i.relative_path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["A", "A/B", "A/B/f.txt"]);
+    }
 }
-
-

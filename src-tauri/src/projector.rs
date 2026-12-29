@@ -5,7 +5,7 @@
 //! (`migrate`, `migrate_restricted`, `deduplicate`, `archive_rot`,
 //! `review`). 100 % local ; SHA-256 et critères ROT réutilisés d'`org_analyzer`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::{self, ClassificationRule, ProjectionFileRow, SensitivityLevel};
 use crate::org_analyzer::{hash_file, is_trivial_name, DEFAULT_OBSOLETE_DAYS, HASH_MAX_BYTES};
-use crate::remediator::split_segments;
+use crate::dlp_scanner::HEALTH_REASON_PREFIX;
+use crate::remediator::{apply_collision_suffix, split_segments};
+use crate::text_match::{contains_term, fold, words, Tolerance};
 
 /// Repli non classé : `SITE-DIRECTION/A_CLASSER`, action `review`.
 pub const UNCLASSIFIED_SITE: &str = "SITE-DIRECTION";
@@ -100,33 +102,6 @@ const SITE_ORDER: &[&str] = &[
     "SITE-PLANIFICATION-TRANSITION", "SITE-TOURISME", "SITE-URBANISME",
     UNCLASSIFIED_SITE, UNCLASSIFIED_BUCKET,
 ];
-
-/// Minuscules + suppression des accents (`Médiathèque` -> `mediatheque`).
-pub(crate) fn fold(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            'æ' | 'Æ' => out.push_str("ae"),
-            'œ' | 'Œ' => out.push_str("oe"),
-            _ => {
-                for lc in c.to_lowercase() {
-                    out.push(match lc {
-                        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
-                        'ç' => 'c',
-                        'é' | 'è' | 'ê' | 'ë' => 'e',
-                        'î' | 'ï' => 'i',
-                        'ô' | 'ö' => 'o',
-                        'ù' | 'û' | 'ü' => 'u',
-                        'ÿ' => 'y',
-                        'ñ' => 'n',
-                        other => other,
-                    });
-                }
-            }
-        }
-    }
-    out
-}
 
 /// Bloc d'origine d'un chemin scanné (premier segment).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,34 +241,24 @@ fn is_rot(file: &ProjectionFileRow, cutoff: DateTime<Utc>) -> Option<&'static st
     None
 }
 
-/// Score lexical d'une règle : segment de dossier exact (10) > mot-clé dans
-/// le nom de fichier (4), pondéré par le nombre de mots-clés distincts.
-fn score_rule(rule: &ClassificationRule, folded_path: &str, folded_name: &str, segments: &[String]) -> Option<(i64, Vec<String>)> {
-    let keywords: Vec<String> = rule.keywords.split(';').map(|k| fold(k.trim())).filter(|k| !k.is_empty()).collect();
-    if keywords.is_empty() {
-        return None;
-    }
+/// Score lexical d'une règle : mot-clé trouvé dans un dossier ou dans le nom
+/// du fichier (10), ou à cheval sur deux niveaux (6), cumulé par mot-clé
+/// distinct. Comparaison par mots entiers : « eau » ne reconnaît pas « bureau ».
+fn score_rule(rule: &ClassificationRule, segments: &[Vec<String>]) -> Option<(i64, Vec<String>)> {
+    let path: Vec<String> = segments.concat();
     let mut score: i64 = 0;
     let mut hits: Vec<String> = Vec::new();
-    for kw in &keywords {
-        if fold(&segments.join("/")).contains(kw.as_str()) {
-            if segments.iter().any(|s| s == kw || s.contains(kw.as_str())) {
-                score += 10;
-            } else {
-                score += 6;
-            }
-            hits.push(kw.clone());
-        } else if folded_name.contains(kw.as_str()) {
-            score += 4;
-            hits.push(kw.clone());
+    for kw in rule.keywords.split(';').map(str::trim).filter(|k| !k.is_empty()) {
+        if segments.iter().any(|s| contains_term(s, kw, Tolerance::Prefix)) {
+            score += 10;
+        } else if contains_term(&path, kw, Tolerance::Prefix) {
+            score += 6;
+        } else {
+            continue;
         }
+        hits.push(fold(kw));
     }
-    let _ = folded_path;
-    if hits.is_empty() {
-        None
-    } else {
-        Some((score, hits))
-    }
+    if hits.is_empty() { None } else { Some((score, hits)) }
 }
 
 /// Résultat du matching matrice pour un fichier.
@@ -304,8 +269,9 @@ struct RuleMatch {
     matched_segment: Option<String>,
 }
 
-fn best_rule_match(rules: &[ClassificationRule], folded_path: &str, folded_name: &str, level: &SensitivityLevel) -> Option<RuleMatch> {
-    let segments: Vec<String> = split_segments(folded_path).iter().map(|s| fold(s)).collect();
+fn best_rule_match(rules: &[ClassificationRule], relative_path: &str, level: &SensitivityLevel) -> Option<RuleMatch> {
+    let names = split_segments(relative_path);
+    let segments: Vec<Vec<String>> = names.iter().map(|s| words(s)).collect();
     let mut best: Option<RuleMatch> = None;
     for (idx, rule) in rules.iter().enumerate() {
         if !rule.enabled {
@@ -316,10 +282,14 @@ fn best_rule_match(rules: &[ClassificationRule], folded_path: &str, folded_name:
         {
                 continue;
         }
-        let Some((score, hits)) = score_rule(rule, folded_path, folded_name, &segments) else {
+        let Some((score, hits)) = score_rule(rule, &segments) else {
             continue;
         };
-        let segment = segments.iter().position(|seg| hits.iter().any(|h| seg == h || seg.contains(h.as_str()))).map(|i| segments[i].clone());
+        // Dossiers seulement : le nom du fichier ne peut pas devenir un sous-dossier.
+        let segment = segments[..segments.len().saturating_sub(1)]
+            .iter()
+            .position(|seg| hits.iter().any(|h| contains_term(seg, h, Tolerance::Prefix)))
+            .map(|i| fold(&names[i]));
         let candidate = RuleMatch { rule_idx: idx, score, hits, matched_segment: segment };
         match &best {
             None => best = Some(candidate),
@@ -337,8 +307,16 @@ fn best_rule_match(rules: &[ClassificationRule], folded_path: &str, folded_name:
     best
 }
 
-fn has_compta_keyword(folded_path: &str) -> bool {
-    COMPTA_FALLBACK_KEYWORDS.iter().any(|kw| folded_path.contains(kw))
+fn has_compta_keyword(relative_path: &str) -> bool {
+    let path = words(relative_path);
+    COMPTA_FALLBACK_KEYWORDS.iter().any(|kw| contains_term(&path, kw, Tolerance::Prefix))
+}
+
+/// Donnée de santé : ne doit jamais être routée ailleurs que vers les RH.
+fn is_health_data(file: &ProjectionFileRow) -> bool {
+    file.sensitivity_reasons
+        .as_deref()
+        .is_some_and(|r| r.split(';').any(|reason| reason.starts_with(HEALTH_REASON_PREFIX)))
 }
 
 fn build_projected_path(rule: &ClassificationRule, file: &ProjectionFileRow, matched_segment: Option<&str>) -> String {
@@ -363,12 +341,10 @@ fn build_projected_path(rule: &ClassificationRule, file: &ProjectionFileRow, mat
 
 fn decide(file: &ProjectionFileRow, rules: &[ClassificationRule], cutoff: DateTime<Utc>) -> Decision {
     let block = detect_source_block(&file.relative_path);
-    let folded_path = fold(&file.relative_path);
-    let folded_name = fold(&file.name);
 
     // 1. Règle de sécurité DLP prioritaire.
     if file.sensitivity_level == SensitivityLevel::Restricted {
-        let site = if has_compta_keyword(&folded_path) { COMPTA_SITE } else { RH_SITE };
+        let site = if !is_health_data(file) && has_compta_keyword(&file.relative_path) { COMPTA_SITE } else { RH_SITE };
         let reason = format!(
             "DLP Restricted : routage obligatoire vers {site} (bloc d'origine {})",
             block.label()
@@ -401,7 +377,7 @@ fn decide(file: &ProjectionFileRow, rules: &[ClassificationRule], cutoff: DateTi
     }
 
     // 3. Matching matrice par priorité + scoring lexical.
-    if let Some(m) = best_rule_match(rules, &folded_path, &folded_name, &file.sensitivity_level) {
+    if let Some(m) = best_rule_match(rules, &file.relative_path, &file.sensitivity_level) {
         let rule = &rules[m.rule_idx];
         let projected = build_projected_path(rule, file, m.matched_segment.as_deref());
         let where_hit = m.matched_segment.as_deref().unwrap_or("nom de fichier");
@@ -439,12 +415,13 @@ fn load_session_and_rules(conn: &Connection, session_id: i64) -> Result<(String,
     Ok((source_path, rules))
 }
 
-/// Dédoublonnage inter-blocs en deux passes (v1.2.3) : regroupement
-/// préalable par couple (taille, nom normalisé), puis lecture SHA-256 des
-/// seuls candidats multi-occurrences <= 100 Mo. Les fichiers dont le couple
-/// (taille, nom) est unique ne touchent pas le disque. Le gardien est
-/// l'occurrence `DOSSIERS DE TRAVAIL` d'abord, puis le chemin le plus
-/// court, puis l'`id` minimal.
+/// Dédoublonnage inter-blocs en deux passes : regroupement par couple
+/// (taille, nom normalisé), puis comparaison SHA-256 des seuls candidats.
+///
+/// Seul un contenu identique fait un doublon. Un fichier illisible ou de plus
+/// de 100 Mo reste à migrer, avec la mention d'un doublon possible à vérifier.
+/// Copie conservée : la plus sensible (son emplacement est le plus protégé),
+/// puis celle de `DOSSIERS DE TRAVAIL`, puis le chemin le plus court.
 fn apply_deduplication(
     files: &[ProjectionFileRow],
     decisions: &mut [Decision],
@@ -482,26 +459,25 @@ fn apply_deduplication(
         files.len() as i64,
     );
 
-    // Passe 2 : SHA-256 uniquement pour les candidats <= 100 Mo existant sur
-    // disque ; les groupes > 100 Mo gardent la clé (taille, nom).
+    // Passe 2 : SHA-256 des candidats <= 100 Mo.
     let mut by_key: HashMap<String, Vec<usize>> = HashMap::new();
     let mut hashed: i64 = 0;
     for group in &candidate_groups {
         let candidate_size = files[group[0]].size_bytes;
         if candidate_size > HASH_MAX_BYTES {
-            let key = format!("sz:{}:{}", candidate_size, fold(&files[group[0]].name));
-            by_key.entry(key).or_default().extend(group.iter().copied());
+            for &idx in group {
+                decisions[idx].reason.push_str(" — doublon possible non vérifié (plus de 100 Mo)");
+            }
             hashed += group.len() as i64;
             continue;
         }
         for &idx in group {
             let file = &files[idx];
             let full = root.join(file.relative_path.replace('/', std::path::MAIN_SEPARATOR_STR));
-            let key = match hash_file(&full) {
-                Some(h) => format!("sha:{h}"),
-                None => format!("sz:{}:{}", file.size_bytes, fold(&file.name)),
-            };
-            by_key.entry(key).or_default().push(idx);
+            match hash_file(&full) {
+                Some(h) => by_key.entry(h).or_default().push(idx),
+                None => decisions[idx].reason.push_str(" — doublon possible non vérifié (fichier illisible)"),
+            }
             hashed += 1;
             if hashed % 250 == 0 || hashed == total_candidates {
                 let ratio = if total_candidates > 0 {
@@ -538,9 +514,11 @@ fn apply_deduplication(
         let mut sorted = indices.clone();
         sorted.sort_by(|&a, &b| {
             let (fa, fb) = (&files[a], &files[b]);
-            detect_source_block(&fa.relative_path)
-                .keep_rank()
-                .cmp(&detect_source_block(&fb.relative_path).keep_rank())
+            fb.sensitivity_level
+                .rank()
+                .cmp(&fa.sensitivity_level.rank())
+                .then(detect_source_block(&fa.relative_path).keep_rank()
+                .cmp(&detect_source_block(&fb.relative_path).keep_rank()))
                 .then(fa.relative_path.chars().count().cmp(&fb.relative_path.chars().count()))
                 .then(fa.relative_path.cmp(&fb.relative_path))
                 .then(fa.id.cmp(&fb.id))
@@ -558,6 +536,26 @@ fn apply_deduplication(
                 "Doublon inter-blocs : copie conservée en « {keeper_path} » ({keeper_block})"
             );
         }
+    }
+}
+
+/// Rend uniques les chemins projetés des fichiers à migrer : deux fichiers
+/// différents ne doivent jamais viser le même emplacement.
+fn resolve_target_collisions(decisions: &mut [Decision]) {
+    let mut taken: HashSet<(String, String)> = HashSet::new();
+    for d in decisions.iter_mut() {
+        if matches!(d.action, ProjectionAction::Deduplicate | ProjectionAction::ArchiveRot) {
+            continue;
+        }
+        let library = d.library.clone().unwrap_or_default().to_lowercase();
+        let Some(path) = d.projected_path.clone() else { continue };
+        let mut candidate = path.clone();
+        let mut n = 1;
+        while !taken.insert((library.clone(), candidate.to_lowercase())) {
+            candidate = apply_collision_suffix(&path, n);
+            n += 1;
+        }
+        d.projected_path = Some(candidate);
     }
 }
 
@@ -623,6 +621,7 @@ pub fn compute_projection_decisions(
         }
     }
     apply_deduplication(files, &mut decisions, &input.source_path, session_id, progress);
+    resolve_target_collisions(&mut decisions);
     decisions
 }
 
@@ -844,7 +843,7 @@ pub fn rebuild_summary_from_db(conn: &Connection, session_id: i64) -> Result<Opt
     let mut stmt = conn
         .prepare(
             "SELECT relative_path, size_bytes, sensitivity_level, projection_action, projected_site \
-             FROM scanned_files WHERE session_id = ?1 AND projection_action IS NOT NULL ORDER BY id",
+             FROM scanned_files WHERE session_id = ?1 AND projection_action IS NOT NULL AND attributes <> 16 ORDER BY id",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
@@ -994,8 +993,14 @@ mod tests {
     #[test]
     fn dedoublonnage_inter_blocs_conserve_dossiers_de_travail() {
         let (_tmp, conn, sid) = test_conn();
-        insert_file(&conn, sid, "01_Dossiers_de_travail/Communication/Rapport_annuel.pdf", 4096, 30, SensitivityLevel::Internal);
-        insert_file(&conn, sid, "02_Boite_a_outils/Communication/Rapport_annuel.pdf", 4096, 30, SensitivityLevel::Internal);
+        let dir = tempfile::tempdir().unwrap();
+        conn.execute("UPDATE sessions SET source_path = ?1", [dir.path().to_str().unwrap()]).unwrap();
+        for block in ["01_Dossiers_de_travail", "02_Boite_a_outils"] {
+            let sub = dir.path().join(block).join("Communication");
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join("Rapport_annuel.pdf"), [7u8; 4096]).unwrap();
+            insert_file(&conn, sid, &format!("{block}/Communication/Rapport_annuel.pdf"), 4096, 30, SensitivityLevel::Internal);
+        }
         let summary = project_session_to_target(&conn, &sid.to_string()).unwrap();
         let (site, action, _) = projection_of(&conn, "01_Dossiers_de_travail/Communication/Rapport_annuel.pdf");
         assert_eq!(site.as_deref(), Some("SITE-COMMUNICATION"));
@@ -1135,5 +1140,59 @@ mod tests {
             assert_eq!(action.as_deref(), Some("migrate"), "pour {rel}");
         }
     }
-}
 
+    fn projected_path(conn: &Connection, rel: &str) -> String {
+        conn.query_row("SELECT projected_path FROM scanned_files WHERE relative_path = ?1", [rel], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn donnees_de_sante_jamais_vers_la_comptabilite() {
+        let (_tmp, conn, sid) = test_conn();
+        for rel in ["Contributions/arret maladie Dupont.pdf", "Compta/arret maladie Durand.pdf"] {
+            insert_file(&conn, sid, rel, 10, 1, SensitivityLevel::Restricted);
+        }
+        conn.execute("UPDATE scanned_files SET sensitivity_reasons = 'nir;sante:arret maladie'", []).unwrap();
+        // « Contributions » ne contient pas le mot « rib », même sans motif de santé.
+        insert_file(&conn, sid, "Contributions/nir.txt", 11, 1, SensitivityLevel::Restricted);
+        project_session_to_target(&conn, &sid.to_string()).unwrap();
+        for rel in ["Contributions/arret maladie Dupont.pdf", "Compta/arret maladie Durand.pdf", "Contributions/nir.txt"] {
+            assert_eq!(projection_of(&conn, rel).0.as_deref(), Some(RH_SITE), "{rel}");
+        }
+    }
+
+    #[test]
+    fn mots_cles_compares_par_mots_entiers() {
+        let (_tmp, conn, sid) = test_conn();
+        insert_file(&conn, sid, "X/Tableau.xlsx", 10, 1, SensitivityLevel::Internal);
+        insert_file(&conn, sid, "X/Fablab.pdf", 11, 1, SensitivityLevel::Internal);
+        project_session_to_target(&conn, &sid.to_string()).unwrap();
+        // « tableau » contient « eau », mais ne relève pas du pôle technique.
+        assert_eq!(projection_of(&conn, "X/Tableau.xlsx").1.as_deref(), Some("review"));
+        // Mot-clé trouvé dans le seul nom de fichier : aucun sous-dossier créé.
+        assert_eq!(projected_path(&conn, "X/Fablab.pdf"), "SITE-ENFANCE-JEUNESSE-CULTURE/Fablab.pdf");
+    }
+
+    #[test]
+    fn homonymes_non_verifies_migres_sans_se_recouvrir() {
+        let (_tmp, conn, sid) = test_conn();
+        // Même nom, même taille, mais illisibles : rien ne prouve un doublon.
+        for rel in ["Equipe A/certificat medical.pdf", "Equipe B/certificat medical.pdf"] {
+            insert_file(&conn, sid, rel, 10, 1, SensitivityLevel::Restricted);
+        }
+        let summary = project_session_to_target(&conn, &sid.to_string()).unwrap();
+        assert_eq!(summary.deduplicated_count, 0);
+        assert_eq!(projected_path(&conn, "Equipe A/certificat medical.pdf"), "SITE-RH/certificat medical.pdf");
+        assert_eq!(projected_path(&conn, "Equipe B/certificat medical.pdf"), "SITE-RH/certificat medical_1.pdf");
+        assert!(projection_of(&conn, "Equipe B/certificat medical.pdf").2.unwrap().contains("non vérifié"));
+    }
+
+    #[test]
+    fn dossiers_exclus_de_la_projection() {
+        let (_tmp, conn, sid) = test_conn();
+        insert_file(&conn, sid, "Urbanisme", 0, 1, SensitivityLevel::Internal);
+        conn.execute("UPDATE scanned_files SET attributes = 16", []).unwrap();
+        insert_file(&conn, sid, "Urbanisme/plan.pdf", 10, 1, SensitivityLevel::Internal);
+        let summary = project_session_to_target(&conn, &sid.to_string()).unwrap();
+        assert_eq!((summary.total_files, summary.rot_archived_count), (1, 0));
+    }
+}

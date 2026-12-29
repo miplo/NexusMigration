@@ -16,7 +16,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
-use crate::projector::fold;
+use crate::text_match::fold;
 
 /// Une entrée de dossier analysée par la pré-analyse structurelle.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,7 +113,11 @@ pub fn prescan_folder_structure(
     // Première passe : collecte des dossiers (chemin relatif, profondeur,
     // nom de base, date de modification). Annulation vérifiée à chaque entrée.
     let mut raw: Vec<(String, i64, String, Option<DateTime<Utc>>)> = Vec::new();
-    for entry in WalkDir::new(&root).into_iter() {
+    // Dossiers cachés (`.git`…) ignorés, comme lors du scan.
+    let visible = |e: &walkdir::DirEntry| {
+        e.depth() == 0 || !crate::smb_scanner::is_hidden_entry(&e.file_name().to_string_lossy(), e.metadata().ok().as_ref())
+    };
+    for entry in WalkDir::new(&root).into_iter().filter_entry(visible) {
         if cancel.load(Ordering::Relaxed) {
             return Err("Pré-analyse annulée par l'utilisateur.".to_string());
         }

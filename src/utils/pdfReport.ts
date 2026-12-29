@@ -2,14 +2,14 @@
 import { jsPDF } from "jspdf";
 
 /**
- * V1.2.7 â€” Export PDF paysage fidÃ¨le d'une page de l'Ã©cran.
+ * V1.2.7 — Export PDF paysage fidèle d'une page de l'écran.
  *
- * Le contenu visible est capturÃ© tel quel (`html-to-image`, rendu navigateur
- * rÃ©el : Tailwind, tableaux, barres) puis paginÃ© verticalement dans un PDF
- * A4 **paysage** via jsPDF â€” l'apparence du rapport est identique Ã  celle du
- * logiciel. Les contrÃ´les interactifs (`button`, `input`, `select`,
+ * Le contenu visible est capturé tel quel (`html-to-image`, rendu navigateur
+ * réel : Tailwind, tableaux, barres) puis paginé verticalement dans un PDF
+ * A4 **paysage** via jsPDF — l'apparence du rapport est identique à celle du
+ * logiciel. Les contrôles interactifs (`button`, `input`, `select`,
  * `textarea`, `[data-pdf-exclude]`) sont exclus de la capture.
- * Chaque page reÃ§oit un en-tÃªte (titre + date) et un pied (app + pagination).
+ * Chaque page reçoit un en-tête (titre + date) et un pied (app + pagination).
  */
 
 /** Résultat d'un export PDF : le document généré, prêt à être enregistré. */
@@ -21,19 +21,19 @@ export interface PdfReportResult {
 }
 
 export interface PdfReportOptions {
-  /** Titre affichÃ© dans l'en-tÃªte du PDF (dÃ©jÃ  traduit par l'appelant). */
+  /** Titre affiché dans l'en-tête du PDF (déjà traduit par l'appelant). */
   title: string;
   /** Nom de fichier sans extension (ex. `nexusmigration-historique`). */
   fileName: string;
-  /** Texte du pied de page (dÃ©jÃ  traduit), ex. `NexusMigration v1.2.7`. */
+  /** Texte du pied de page (déjà traduit), ex. `NexusMigration v1.2.7`. */
   footerText: string;
-  /** LibellÃ© du numÃ©ro de page, ex. `Page`. */
+  /** Libellé du numéro de page, ex. `Page`. */
   pageLabel: string;
-  /** LibellÃ© de la date de gÃ©nÃ©ration, ex. `GÃ©nÃ©rÃ© le`. */
+  /** Libellé de la date de génération, ex. `Généré le`. */
   generatedAtLabel: string;
 }
 
-const PAGE_W = 297; // mm â€” A4 paysage
+const PAGE_W = 297; // mm — A4 paysage
 const PAGE_H = 210; // mm
 const MARGIN = 10; // mm
 const HEADER_H = 12; // mm (titre + date)
@@ -115,12 +115,12 @@ function loadImage(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error("Ã‰chec du chargement de la capture."));
+    img.onerror = () => reject(new Error("Échec du chargement de la capture."));
     img.src = src;
   });
 }
 
-/** Pose l'en-tÃªte (titre + date) et le pied de page (app + pagination). */
+/** Pose l'en-tête (titre + date) et le pied de page (app + pagination). */
 function stampHeaderFooter(
   doc: jsPDF,
   options: PdfReportOptions,
@@ -149,15 +149,15 @@ function stampHeaderFooter(
 }
 
 /**
- * Capture le(s) nÅ“ud(s) DOM fourni(s), les pagine en paysage A4 et dÃ©clenche
- * le tÃ©lÃ©chargement du PDF. LÃ¨ve en cas d'Ã©chec (l'appelant affiche l'erreur).
+ * Capture le(s) nœud(s) DOM fourni(s), les pagine en paysage A4 et déclenche
+ * le téléchargement du PDF. Lève en cas d'échec (l'appelant affiche l'erreur).
  */
 export async function exportNodesToLandscapePdf(
   nodes: HTMLElement[],
   options: PdfReportOptions,
 ): Promise<PdfReportResult> {
   const visible = nodes.filter((n) => n.offsetParent !== null || n === document.body);
-  if (visible.length === 0) throw new Error("Aucun contenu visible Ã  exporter.");
+  if (visible.length === 0) throw new Error("Aucun contenu visible à exporter.");
 
   const contentTop = MARGIN + HEADER_H;
   const contentBottom = PAGE_H - MARGIN - FOOTER_H;
