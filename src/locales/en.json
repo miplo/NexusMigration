@@ -373,5 +373,10 @@
     "duplicateHelp": "Same content as another file in the plan.",
     "empty": "Empty or temporary",
     "emptyHelp": "Files with no content, or created by software for its own use."
+  },
+  "crash": {
+    "title": "The display has stopped",
+    "body": "Your analyses are safe. Reload the page; if the error comes back, pass on the message below.",
+    "reload": "Reload"
   }
 }

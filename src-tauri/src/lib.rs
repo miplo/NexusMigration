@@ -1318,6 +1318,35 @@ fn get_org_report(
 }
 
 
+/// Transmet à la fenêtre la grande icône de l'exécutable. Tauri ne fournit que
+/// la petite, celle de la barre de titre : la barre des tâches restait sur une
+/// icône générique.
+#[cfg(windows)]
+fn show_taskbar_icon(window: &tauri::WebviewWindow) {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, LoadImageW, SendMessageW, ICON_BIG, IMAGE_ICON, LR_SHARED, SM_CXICON, SM_CYICON, WM_SETICON,
+    };
+    /// Numéro donné à l'icône par `tauri-build`.
+    const APP_ICON: u16 = 32512;
+    let Ok(hwnd) = window.hwnd() else { return };
+    // SAFETY : la fenêtre existe, l'icône est une ressource de l'exécutable et,
+    // partagée (`LR_SHARED`), n'a pas à être libérée.
+    unsafe {
+        let icon = LoadImageW(
+            GetModuleHandleW(std::ptr::null()),
+            APP_ICON as usize as *const u16,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXICON),
+            GetSystemMetrics(SM_CYICON),
+            LR_SHARED,
+        );
+        if !icon.is_null() {
+            SendMessageW(hwnd.0 as _, WM_SETICON, ICON_BIG as usize, icon as isize);
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1357,6 +1386,10 @@ pub fn run() {
                     }
                 };
             app.manage(AppState::new(conn, recovered_session_ids));
+            #[cfg(windows)]
+            for window in app.webview_windows().values() {
+                show_taskbar_icon(window);
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

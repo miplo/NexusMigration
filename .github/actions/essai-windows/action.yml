@@ -1,0 +1,15 @@
+name: Essai sous Windows
+description: Compile l'application, l'ouvre et parcourt ses pages.
+runs:
+  using: composite
+  steps:
+    - shell: pwsh
+      run: cargo build --locked --features tauri/custom-protocol --manifest-path src-tauri/Cargo.toml
+    # Autorise la lecture de la page, sur cette machine d'essai uniquement.
+    - shell: pwsh
+      run: |
+        $k = "HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments"
+        New-Item -Path $k -Force | Out-Null
+        New-ItemProperty -Path $k -Name "tauri-app.exe" -Value "--remote-debugging-port=9222 --remote-allow-origins=*" -Force | Out-Null
+    - shell: pwsh
+      run: node .github/scripts/check-window.mjs src-tauri/target/debug/tauri-app.exe

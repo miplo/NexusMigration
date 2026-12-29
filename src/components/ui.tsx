@@ -161,7 +161,9 @@ export function DataTable<T>({ rows, columns, rowKey, searchText, toolbar, empty
     // `searchText` est recréée à chaque rendu mais ne dépend que de la ligne.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rows, query]);
-  useEffect(() => setPage(1), [rows, query, size]);
+  useEffect(() => {
+    setPage(1);
+  }, [rows, query, size]);
 
   const pageCount = Math.max(1, Math.ceil(found.length / size));
   const current = Math.min(page, pageCount);

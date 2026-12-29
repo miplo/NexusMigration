@@ -51,6 +51,7 @@ jobs:
       # est incomplet et ne peut pas configurer OpenSSL.
       - run: npm run build
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - uses: ./.github/actions/essai-windows
 
       - name: Build, sign and publish
         uses: tauri-apps/tauri-action@v0
@@ -62,16 +63,13 @@ jobs:
           tagName: v__VERSION__
           releaseName: "NexusMigration v__VERSION__"
           releaseBody: |
-            Un plan à relire, jamais appliqué à votre place.
+            Corrige la page blanche de la v2.6.0.
 
-            - « Appliquer les corrections » disparaît : l'application ne peut plus copier ni renommer vos fichiers.
-            - Nouvelle catégorie « À arbitrer » pour les données de santé, sociales ou restreintes.
-            - Le plan conserve toute l'arborescence et reprend les noms proposés.
-            - Les dossiers et fichiers non lus sont signalés et listés.
-            - Un dossier mal nommé ne compte plus que pour une anomalie.
-            - Les exports CSV s'ouvrent en colonnes dans Excel.
+            - L'interface s'affiche de nouveau avec les versions récentes de WebView2.
+            - La barre des tâches porte l'icône de l'application.
+            - En cas d'erreur d'affichage, un message et un bouton « Recharger » remplacent la page blanche.
 
-            **Relancez le diagnostic et le plan de vos analyses : les anciens résultats, inexacts, sont retirés.**
+            **Si vous avez installé la v2.6.0, installez cette version à la main : la page blanche empêche la mise à jour automatique.**
 
             Depuis la v2.0.0, lancez l'installateur `.exe` ci-dessous par-dessus la version installée, sans désinstaller. Depuis la v2.1.1, la mise à jour est automatique.
           releaseDraft: false

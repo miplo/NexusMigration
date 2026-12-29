@@ -362,7 +362,11 @@ function App() {
   );
   // Une nouvelle page s'ouvre en haut ; changer d'analyse garde la position.
   const mainRef = useRef<HTMLElement>(null);
-  useEffect(() => mainRef.current?.scrollTo(0, 0), [shown]);
+  useEffect(() => {
+    // Accolades nécessaires : `scrollTo` renvoie une promesse dans les WebView
+    // récentes, que React prendrait pour une fonction de nettoyage.
+    void mainRef.current?.scrollTo(0, 0);
+  }, [shown]);
   const props = session && data ? { session, data, busy, task } : null;
 
   return (

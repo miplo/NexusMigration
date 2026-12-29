@@ -1,4 +1,4 @@
-# NexusMigration — v2.6.0
+# NexusMigration — v2.6.1
 
 **NexusMigration** (by SYNÍR Studio) is a Windows desktop application
 (Tauri v2 · Rust · React 19 · TypeScript) dedicated to **auditing SMB file
@@ -165,6 +165,13 @@ reports are **not** encrypted. The database holds tables `sessions`, `scanned_fi
 [GNU AGPL-3.0](LICENSE).
 
 ## Release notes
+
+### v2.6.1 — Blank window fixed
+
+- v2.6.0 showed a blank window with recent versions of WebView2.
+- The taskbar shows the application icon.
+- A display error now shows a message and a reload button.
+- Each version is opened and browsed on Windows before it is published.
 
 ### v2.6.0 — A plan to review, not to apply
 
