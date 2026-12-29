@@ -41,11 +41,10 @@ jobs:
 
       - run: npm ci
 
-      - name: Tests
-        shell: bash
-        run: |
-          npm run build
-          cargo test --locked --manifest-path src-tauri/Cargo.toml
+      # Shell par défaut (PowerShell), jamais bash : le Perl fourni avec Git Bash
+      # est incomplet et ne peut pas configurer OpenSSL.
+      - run: npm run build
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
 
       - name: Build, sign and publish
         uses: tauri-apps/tauri-action@v0
