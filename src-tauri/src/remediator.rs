@@ -216,13 +216,6 @@ pub fn plan_renames(entries: &[PlanEntry], rules: &[RenameRule]) -> Vec<String> 
     planned
 }
 
-/// Normalise un chemin relatif : segments nettoyés de leurs séparateurs,
-/// joints par `/`, comparaison insensible à la casse côté appelant.
-/// Utilisé pour détecter « proposé == source » indépendamment du séparateur.
-pub fn normalize_path(relative_path: &str) -> String {
-    split_segments(relative_path).join("/")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

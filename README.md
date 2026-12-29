@@ -1,4 +1,4 @@
-# NexusMigration — v2.5.0
+# NexusMigration — v2.6.0
 
 **NexusMigration** (by SYNÍR Studio) is a Windows desktop application
 (Tauri v2 · Rust · React 19 · TypeScript) dedicated to **auditing SMB file
@@ -8,10 +8,9 @@ pushed to SharePoint without having been analysed first, verified against
 Microsoft 365 technical constraints, and corrected/validated via a
 pre-check stage.
 
-> v1.0.0 delivers the scope **SMB/local scan → SharePoint audit → rename
-> simulation (Dry-Run) → secure application → CSV export**. The actual
-> transfer to SharePoint (Entra ID / Microsoft Graph, later spec batches) is
-> voluntarily **not** included in this version.
+**An aid to decision, not an automaton.** The application reads, reports and
+suggests. It never copies, renames, moves or deletes an analysed file, and it
+leaves sensitive or doubtful cases without a suggested destination.
 
 ## Delivered features
 
@@ -35,8 +34,8 @@ pre-check stage.
   are not traversed. Includes real-time tracking
   (files, folders, volume, errors, anomalies) and clean cancellation.
   Files and their anomalies are persisted to SQLite in transactional batches.
-- **SharePoint audit per segment** — each item is checked segment by
-  segment (folders + file) against the official modern SharePoint Online rules:
+- **SharePoint name audit** — the name of each folder and file is checked
+  (a badly named folder is reported once, not for every file inside) against the official modern SharePoint Online rules:
   - **9 blocking forbidden characters** : `" * : < > ? / \ |` (sévérité
     `Error` severity, `invalid_chars` status);
   - **`&`, `#`, `%`, `{`, `}` natively allowed**: kept as-is, without error
@@ -57,8 +56,7 @@ pre-check stage.
   - **empty files** (information) and **files over 250 GB** (error).
   Statuses: `ready`, `name_fixed`, `path_too_long`, `blocked`, `excluded`,
   `empty_file`, `reserved_name`, `invalid_chars`, `max_size_exceeded`.
-- **Rename simulation with collision resolution (Dry-Run)** — automatic
-  cleanup: the 9 forbidden SharePoint Online characters and control
+- **Suggested names** — computed during the analysis, never applied: the 9 forbidden SharePoint Online characters and control
   characters are replaced by `_` (`&`, `#`, `%`, `{`, `}` are kept),
   leading spaces and trailing spaces/dots are trimmed, reserved names are
   prefixed with `_`, truncation to 340 characters preserves the extension and
@@ -66,22 +64,16 @@ pre-check stage.
   files that are already compliant (case-insensitive comparison). Literal
   `RenameRule` rules applied in `priority, id` order (regex rules are ignored
   for lack of a `regex` dependency in v1).
-- **Secure application of corrections** (disabled in the interface since v1.2.6) — two modes, always after explicit
-  confirmation in the interface:
-  - **Sanitised copy** of the items to fix, dates preserved, to a target directory;
-  - **In-place rename**, contents first and folders last.
-
-  No silent overwrite: an existing destination (or one already planned in
-  the batch) is rejected immediately, missing sources and directory
-  traversals (`..`) are rejected, and every attempt — success or failure —
-  is **logged in the database** (`remediation_log`) with a per-file report
-  (applied / skipped / failed) shown to the user. An error on one file never
-  interrupts the batch.
-- **CSV export of the audit report and remediation plan** — command
-  `export_audit_csv(session_id, output_path)`, columns
-  `relative_path,proposed_path,audit_status,issue_type,severity,message`,
-  **UTF-8 with BOM** (Excel compatibility) and RFC 4180 field escaping
-  (commas, quotes, line breaks).
+- **Suggested plan** (`projector.rs`) — for each file, one of six outcomes:
+  suggested destination, to arbitrate (health, social or restricted data), to
+  classify (no matching rule), to review (unchanged for 5 years), duplicate
+  (identical content), empty or temporary. The rule with the most matching
+  keywords wins, priority breaks ties. The source tree is kept in full, with
+  the suggested names.
+- **Unread items** — whatever could not be read during an analysis is stored,
+  listed with its reason and flagged on the overview page.
+- **CSV exports** — name issues and suggested plan, UTF-8 with BOM, `;`
+  separator (opens in columns in French Excel).
 
 ## Interface
 
@@ -96,7 +88,6 @@ pre-check stage.
 - Long operations are shown in the side menu, whatever the page.
 - Each analysis page exports as a landscape A4 PDF in the Downloads folder.
   Long lists are limited to their first 100 rows, which the report states.
-- "Apply fixes" stays visible but disabled (since v1.2.6).
 
 Source layout: `src/App.tsx` (state and navigation), `src/views` (one file per
 page), `src/components` (shared elements), `src/lib` (formatting, types).
@@ -174,6 +165,21 @@ reports are **not** encrypted. The database holds tables `sessions`, `scanned_fi
 [GNU AGPL-3.0](LICENSE).
 
 ## Release notes
+
+### v2.6.0 — A plan to review, not to apply
+
+- "Apply fixes" is gone, along with the code able to copy or rename files.
+- Health, social and restricted data go to "To arbitrate", with no destination.
+  They used to be sent to the HR site, whether about staff or users.
+- The plan keeps the whole source tree and uses the suggested names.
+- The "RH & Paie" rule now applies: it required a level that never reached it.
+  It is corrected on existing databases unless it was customised.
+- Unread folders and files are listed, and the analysis is marked incomplete.
+- A badly named folder counts as one issue. Existing analyses are updated.
+- Old files are "to review": no more advice to delete them.
+- Volume shares add up to 100 %; both pages use the same catch-all names.
+- CSV files open in columns in French Excel; texts follow the chosen language.
+- Diagnostics and plans computed before v2.6 are removed: run them again.
 
 ### v2.5.0 — Redesigned interface
 
@@ -552,13 +558,9 @@ are only updated by a new scan.
   (`preview_remediation`): sanitisation, 400-character truncation, collision
   resolution.
 
-## Known limitations (v1.0.0)
+## Known limitations
 
-- No SharePoint transfer yet (Entra ID / Graph API): the application
-  prepares and sanitises files locally for a later migration.
-- Regex `RenameRule` rules are ignored (only literal rules are applied);
-  the Source → SharePoint mapping screen is still to come.
-- Segment sanitisation does not replace the `?` / `\` characters at the
-  Windows filesystem level (impossible to create on disk): they are treated
-  as separators/forbidden by the audit and rebuilt segment by segment at
-  execution time.
+- PDF, Word and Excel contents are not read: these files are assessed from their
+  name and folder only.
+- Access rights are not analysed.
+- "Old" only means unchanged for 5 years: retention periods are not managed.

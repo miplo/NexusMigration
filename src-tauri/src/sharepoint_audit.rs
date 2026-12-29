@@ -33,6 +33,37 @@ pub fn is_reserved_name(segment: &str, at_root: bool) -> bool {
         || (at_root && lower == "forms")
 }
 
+/// Description d'une anomalie, en français : base locale et export CSV.
+/// (L'interface compose la sienne, dans la langue choisie.)
+pub fn describe(issue_type: &str, relative_path: &str) -> String {
+    let name = relative_path.rsplit('/').next().unwrap_or(relative_path);
+    match issue_type {
+        "invalid_chars" => {
+            let mut found: Vec<String> = Vec::new();
+            for c in name.chars().filter(|&c| is_forbidden_char(c)) {
+                let shown = if c.is_control() { format!("U+{:04X}", c as u32) } else { c.to_string() };
+                if !found.contains(&shown) {
+                    found.push(shown);
+                }
+            }
+            format!("Caractères refusés par SharePoint : {}", found.join(" "))
+        }
+        "path_too_long" => format!("Chemin de {} caractères, nom de {}", relative_path.chars().count(), name.chars().count()),
+        "reserved_name" => "Nom réservé par Windows ou SharePoint".to_string(),
+        "leading_trailing_spaces" => "Espace au début ou à la fin du nom".to_string(),
+        "trailing_dots" => "Point à la fin du nom".to_string(),
+        "empty_file" => "Fichier vide".to_string(),
+        "max_size_exceeded" => "Fichier de plus de 250 Go".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Les 9 caractères interdits par SharePoint Online (`&`, `#`, `%`, `{`, `}`
+/// sont admis) et les caractères de contrôle.
+fn is_forbidden_char(c: char) -> bool {
+    matches!(c, '"' | '*' | ':' | '<' | '>' | '?' | '/' | '\\' | '|') || c.is_control()
+}
+
 #[derive(Debug, Error)]
 // Variantes réservées aux règles d'audit des lots suivants (taille, fichiers vides…).
 #[allow(dead_code)]
@@ -110,7 +141,6 @@ pub enum IssueSeverity {
 pub struct AuditConfig {
     pub max_path_length: usize,
     pub max_file_size_bytes: u64,
-    pub forbidden_chars: Vec<char>,
 }
 
 impl Default for AuditConfig {
@@ -120,7 +150,6 @@ impl Default for AuditConfig {
             max_file_size_bytes: 250 * 1024 * 1024 * 1024,
             // Les 9 caractères officiellement interdits par Microsoft
             // SharePoint Online (`&`, `#`, `%`, `{`, `}` sont autorisés).
-            forbidden_chars: vec!['"', '*', ':', '<', '>', '?', '/', '\\', '|'],
         }
     }
 }
@@ -129,12 +158,12 @@ impl Default for AuditConfig {
 pub fn check_size(result: &mut AuditResult, size_bytes: u64, config: &AuditConfig) {
     result.size_bytes = size_bytes;
     let (issue_type, severity, message, status) = if size_bytes == 0 {
-        (AuditIssueType::EmptyFile, IssueSeverity::Info, "File is empty (0 byte)".to_string(), ComplianceStatus::EmptyFile)
+        (AuditIssueType::EmptyFile, IssueSeverity::Info, describe("empty_file", ""), ComplianceStatus::EmptyFile)
     } else if size_bytes > config.max_file_size_bytes {
         (
             AuditIssueType::MaxSizeExceeded,
             IssueSeverity::Error,
-            format!("File size {size_bytes} exceeds SharePoint maximum of {} bytes", config.max_file_size_bytes),
+            describe("max_size_exceeded", ""),
             ComplianceStatus::MaxSizeExceeded,
         )
     } else {
@@ -176,117 +205,32 @@ pub fn check_file(path: &Path, config: &AuditConfig) -> Result<AuditResult, Audi
         .filter(|s| !s.is_empty())
         .collect();
 
-    for (index, segment) in segments.iter().enumerate() {
-        for c in segment.chars() {
-            if c.is_control() || config.forbidden_chars.contains(&c) {
-                issues.push(AuditIssue {
-                    issue_type: AuditIssueType::InvalidChars,
-                    severity: IssueSeverity::Error,
-                    message: if c.is_control() {
-                        format!(
-                            "Control character U+{:04X} is forbidden in SharePoint file names",
-                            c as u32
-                        )
-                    } else {
-                        format!(
-                            "Character '{}' is forbidden in SharePoint file names",
-                            c
-                        )
-                    },
-                    suggestion: Some("_".to_string()),
-                });
-                status = ComplianceStatus::InvalidChars;
-            }
+    // Seul le nom de l'élément est contrôlé : un dossier mal nommé est signalé
+    // une fois, sur le dossier, et non sur chacun des fichiers qu'il contient.
+    let relative = segments.join("/");
+    let segment = segments.last().map(String::as_str).unwrap_or_default();
+    let mut report = |issue_type: AuditIssueType, code: &str, severity: IssueSeverity, new_status: ComplianceStatus, prevails: bool| {
+        issues.push(AuditIssue { issue_type, severity, message: describe(code, &relative), suggestion: None });
+        if prevails || status == ComplianceStatus::Ready {
+            status = new_status;
         }
-        if is_reserved_name(segment, index == 0) {
-            issues.push(AuditIssue {
-                issue_type: AuditIssueType::ReservedName,
-                severity: IssueSeverity::Critical,
-                message: format!(
-                    "Name '{}' is a reserved Windows/SharePoint name",
-                    segment
-                ),
-                suggestion: Some(format!("_{}", segment)),
-            });
-            status = ComplianceStatus::ReservedName;
-        }
-
-        let segment_len = segment.chars().count();
-        if segment_len > MAX_SEGMENT_LENGTH {
-            issues.push(AuditIssue {
-                issue_type: AuditIssueType::PathTooLong,
-                severity: IssueSeverity::Error,
-                message: format!("Name length {segment_len} exceeds maximum of {MAX_SEGMENT_LENGTH} characters"),
-                suggestion: Some(format!("Shorten the name to {MAX_SEGMENT_LENGTH} characters")),
-            });
-            if status == ComplianceStatus::Ready {
-                status = ComplianceStatus::PathTooLong;
-            }
-        }
-
-        // Le point initial (`.gitignore`) est accepté par SharePoint.
-        // Espaces en début, espaces/points en fin de segment : interdits par SharePoint,
-        // corrigibles par le remediator (`NameCorrected`, jamais bloquant).
-        let starts_space = segment.starts_with(' ');
-        let ends_space = segment.ends_with(' ');
-        let ends_dot = segment.ends_with('.');
-        if starts_space {
-            issues.push(AuditIssue {
-                issue_type: AuditIssueType::LeadingSpaces,
-                severity: IssueSeverity::Warning,
-                message: format!(
-                    "Name segment '{}' starts with a space",
-                    segment
-                ),
-                suggestion: Some("Remove leading spaces".to_string()),
-            });
-            if status == ComplianceStatus::Ready {
-                status = ComplianceStatus::NameCorrected;
-            }
-        }
-        if ends_space {
-            issues.push(AuditIssue {
-                issue_type: AuditIssueType::TrailingSpaces,
-                severity: IssueSeverity::Warning,
-                message: format!("Name segment '{}' ends with a space", segment),
-                suggestion: Some("Remove trailing spaces".to_string()),
-            });
-            if status == ComplianceStatus::Ready {
-                status = ComplianceStatus::NameCorrected;
-            }
-        }
-        if ends_dot {
-            issues.push(AuditIssue {
-                issue_type: AuditIssueType::TrailingDots,
-                severity: IssueSeverity::Warning,
-                message: format!("Name segment '{}' ends with a dot", segment),
-                suggestion: Some("Remove trailing dots".to_string()),
-            });
-            if status == ComplianceStatus::Ready {
-                status = ComplianceStatus::NameCorrected;
-            }
-        }
+    };
+    if segment.chars().any(is_forbidden_char) {
+        report(AuditIssueType::InvalidChars, "invalid_chars", IssueSeverity::Error, ComplianceStatus::InvalidChars, true);
     }
-
-    // Limite sur le chemin relatif complet normalisé (segments joints par `/`).
-    let normalized_relative_path = segments.join("/");
-    let normalized_len = normalized_relative_path.chars().count();
-    if normalized_len > config.max_path_length {
-        issues.push(AuditIssue {
-            issue_type: AuditIssueType::PathTooLong,
-            severity: IssueSeverity::Error,
-            message: format!(
-                "Path length {} exceeds {} characters ({} SharePoint maximum, minus {} reserved for the site and library)",
-                normalized_len, config.max_path_length, SHAREPOINT_MAX_PATH, TARGET_PREFIX_RESERVE
-            ),
-            suggestion: Some(format!(
-                "Truncate path to fit {} characters",
-                config.max_path_length
-            )),
-        });
-        if status == ComplianceStatus::Ready {
-            status = ComplianceStatus::PathTooLong;
-        }
+    if is_reserved_name(segment, segments.len() == 1) {
+        report(AuditIssueType::ReservedName, "reserved_name", IssueSeverity::Critical, ComplianceStatus::ReservedName, true);
+    }
+    if segment.chars().count() > MAX_SEGMENT_LENGTH || relative.chars().count() > config.max_path_length {
+        report(AuditIssueType::PathTooLong, "path_too_long", IssueSeverity::Error, ComplianceStatus::PathTooLong, false);
+    }
+    // Le point initial (`.gitignore`) est accepté par SharePoint.
+    if segment.starts_with(' ') || segment.ends_with(' ') {
+        let issue = if segment.starts_with(' ') { AuditIssueType::LeadingSpaces } else { AuditIssueType::TrailingSpaces };
+        report(issue, "leading_trailing_spaces", IssueSeverity::Warning, ComplianceStatus::NameCorrected, false);
+    }
+    if segment.ends_with('.') {
+        report(AuditIssueType::TrailingDots, "trailing_dots", IssueSeverity::Warning, ComplianceStatus::NameCorrected, false);
     }
 
     if issues.is_empty() {
@@ -429,7 +373,7 @@ mod tests {
     fn nom_reserve_sur_segment_parent_genere_erreur() {
         let config = AuditConfig::default();
         for path in [
-            PathBuf::from(r"CON\Document_2026.pdf"),
+            PathBuf::from(r"Dossier\CON"),
             PathBuf::from("CON.txt"),
             PathBuf::from("aux.doc"),
             PathBuf::from("COM0.txt"),
@@ -482,6 +426,14 @@ mod tests {
         // 340 caractères utiles : 400 moins la place du site et de la bibliothèque.
         assert_eq!(status(&format!("{}/{}", "a".repeat(170), "b".repeat(169))), ComplianceStatus::Ready);
         assert_eq!(status(&format!("{}/{}", "a".repeat(170), "b".repeat(170))), ComplianceStatus::PathTooLong);
+    }
+
+    #[test]
+    fn un_dossier_mal_nomme_est_signale_une_seule_fois() {
+        let issues = |p: &str| check_file(&PathBuf::from(p), &AuditConfig::default()).unwrap().issues;
+        assert_eq!(issues("Projet: A?:").len(), 1);
+        assert_eq!(issues("Projet: A?:")[0].message, "Caractères refusés par SharePoint : : ?");
+        assert!(issues("Projet: A?/note.txt").is_empty());
     }
 
     #[test]

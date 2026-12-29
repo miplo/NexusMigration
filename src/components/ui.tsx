@@ -86,7 +86,7 @@ export function Badge({ tone, children }: { tone: Tone; children: ReactNode }) {
   return <span className={`${BADGE} ${TONES[tone]}`}>{children}</span>;
 }
 
-const LEVEL_TONE: Record<SensitivityLevel, Tone> = { public: "info", internal: "neutral", confidential: "warning", restricted: "bad" };
+const LEVEL_TONE: Record<SensitivityLevel, Tone> = { public: "neutral", internal: "neutral", confidential: "warning", restricted: "bad" };
 export function LevelBadge({ level }: { level: SensitivityLevel }) {
   const { t } = useTranslation();
   return <Badge tone={LEVEL_TONE[level]}>{t(`level.${level}`)}</Badge>;

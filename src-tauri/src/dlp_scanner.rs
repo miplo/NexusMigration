@@ -154,15 +154,19 @@ pub fn is_light_text(relative_path: &str, size_bytes: u64) -> bool {
     let ext = relative_path.rsplit('.').next().unwrap_or("").to_lowercase();
     TEXT_EXTS.contains(&ext.as_str())
 }
-pub fn read_sample(path: &Path, size_bytes: u64) -> Option<String> {
-    if !is_light_text(&path.to_string_lossy(), size_bytes) { return None; }
+fn read_sample(path: &Path) -> std::io::Result<String> {
     let mut buf = Vec::with_capacity(SAMPLE_BYTES);
-    File::open(path).ok()?.take(SAMPLE_BYTES as u64).read_to_end(&mut buf).ok()?;
-    Some(decode_text(&buf))
+    File::open(path)?.take(SAMPLE_BYTES as u64).read_to_end(&mut buf)?;
+    Ok(decode_text(&buf))
 }
-pub fn classify_file(path: &Path, relative_path: &str, size_bytes: u64) -> SensitivityAssessment {
-    let sample = read_sample(path, size_bytes);
-    classify_text(relative_path, sample.as_deref())
+
+/// Niveau d'un fichier, et `true` si son contenu aurait dû être lu mais n'a pas pu l'être.
+pub fn classify_file(path: &Path, relative_path: &str, size_bytes: u64) -> (SensitivityAssessment, bool) {
+    if size_bytes == 0 || !is_light_text(relative_path, size_bytes) {
+        return (classify_text(relative_path, None), false);
+    }
+    let sample = read_sample(path);
+    (classify_text(relative_path, sample.as_deref().ok()), sample.is_err())
 }
 #[cfg(test)]
 mod tests {
@@ -198,6 +202,10 @@ mod tests {
     #[test] fn contenu_ansi_lu() {
         let dir = tempfile::tempdir().unwrap(); let p = dir.path().join("note.txt");
         std::fs::write(&p, b"certificat m\xE9dical").unwrap();
-        assert_eq!(classify_file(&p, "note.txt", 18).level, SensitivityLevel::Restricted);
+        let (found, unreadable) = classify_file(&p, "note.txt", 18);
+        assert_eq!((found.level, unreadable), (SensitivityLevel::Restricted, false));
+        // Contenu illisible : signalé, au lieu de passer pour un fichier sans risque.
+        assert!(classify_file(&dir.path().join("absent.txt"), "absent.txt", 18).1);
+        assert!(!classify_file(&dir.path().join("absent.pdf"), "absent.pdf", 18).1);
     }
 }

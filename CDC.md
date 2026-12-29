@@ -6,9 +6,10 @@
 ### 1. VISION DU PRODUIT & OBJECTIFS
 1. **Finalité :** Concevoir une application bureautique Windows professionnelle permettant d'auditer des partages de fichiers réseau locaux (**SMB / UNC**) et de migrer leur contenu documentaire vers **Microsoft SharePoint Online** (bibliothèques de documents) de manière sécurisée, traçable et résiliente.
 2. **Philosophie « Audit avant Transfert » :** Aucun fichier ne doit être poussé vers SharePoint sans avoir été préalablement analysé, vérifié contre les contraintes techniques de Microsoft 365 et corrigé/validé via une étape de pré-contrôle.
-3. **Architecture modulaire & évolutive :** Le code est structuré en briques indépendantes (scanner réseau, moteur de règles SharePoint, connecteur Microsoft Graph / Entra ID, base locale SQLite, interface React) permettant un développement incrémental par lots sans refonte.
-4. **Internationalisation native (Bilingue FR / EN) :** Interface disponible dès le départ en **Français** (par défaut, `fr.json`) et en **Anglais** (`en.json`) via `i18next`, avec sélecteur de langue dans la barre supérieure et aucun texte figé en dur dans les composants.
-5. **Sécurité & Confidentialité :** Toutes les analyses locales s'exécutent sur le poste administrateur sans transit par un serveur tiers. Les jetons OAuth2 et secrets d'application Entra ID sont chiffrés via le **Gestionnaire d'identifiants Windows** (`keyring`).
+3. **Aide à la décision :** L'application analyse, signale et propose ; elle ne déplace, ne renomme et ne supprime aucun fichier analysé. Les données de santé, sociales ou restreintes restent « à arbitrer », sans destination proposée.
+4. **Architecture modulaire & évolutive :** Le code est structuré en briques indépendantes (scanner réseau, moteur de règles SharePoint, connecteur Microsoft Graph / Entra ID, base locale SQLite, interface React) permettant un développement incrémental par lots sans refonte.
+5. **Internationalisation native (Bilingue FR / EN) :** Interface disponible dès le départ en **Français** (par défaut, `fr.json`) et en **Anglais** (`en.json`) via `i18next`, avec sélecteur de langue dans la barre supérieure et aucun texte figé en dur dans les composants.
+6. **Sécurité & Confidentialité :** Toutes les analyses locales s'exécutent sur le poste administrateur sans transit par un serveur tiers. Les jetons OAuth2 et secrets d'application Entra ID sont chiffrés via le **Gestionnaire d'identifiants Windows** (`keyring`).
 
 ---
 

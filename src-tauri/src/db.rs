@@ -29,6 +29,10 @@ pub struct Session {
     pub total_size_bytes: i64,
     pub scanned_files: i64,
     pub scanned_size_bytes: i64,
+    /// Éléments que l'analyse n'a pas pu lire ; `None` avant la v2.6.
+    pub unreadable_count: Option<i64>,
+    /// Éléments ignorés (cachés, système, temporaires) ; `None` avant la v2.6.
+    pub skipped_count: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -209,52 +213,6 @@ pub struct RenameRule {
     pub created_at: DateTime<Utc>,
 }
 
-/// Mode d'exécution d'une remédiation (Lot 3, CDC §3 Module 3) :
-/// copie assainie vers un répertoire cible, ou renommage sur place.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum RemediationMode {
-    Copy,
-    RenameInPlace,
-}
-
-/// Statut d'exécution d'un fichier dans le journal de remédiation (Lot 3).
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum RemediationStatus {
-    Applied,
-    Skipped,
-    Failed,
-}
-
-/// Une ligne du journal d'exécution (`remediation_log`, Lot 3) : trace
-/// horodatée de chaque renommage/copie tenté, succès comme échec.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RemediationLogEntry {
-    pub id: i64,
-    pub session_id: i64,
-    pub file_id: Option<i64>,
-    pub relative_path: String,
-    pub proposed_path: Option<String>,
-    pub destination_path: Option<String>,
-    pub mode: RemediationMode,
-    pub status: RemediationStatus,
-    pub message: Option<String>,
-    pub created_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-// API Lot 3/4 (mapping source → SharePoint) : schéma et types déjà en place.
-#[allow(dead_code)]
-pub struct SharePointMapping {
-    pub id: i64,
-    pub session_id: i64,
-    pub source_path: String,
-    pub target_site_url: String,
-    pub target_library: String,
-    pub target_folder: Option<String>,
-    pub created_at: DateTime<Utc>,
-}
 
 #[cfg(test)]
 pub fn init_db(db_path: &str) -> DbResult<Connection> {
@@ -271,31 +229,103 @@ pub fn prepare(conn: &Connection) -> DbResult<()> {
     conn.execute_batch(MIGRATIONS)?;
     ensure_sensitivity_columns(conn)?;
     ensure_projection_columns(conn)?;
+    ensure_columns(conn, "sessions", &[("unreadable_count", "INTEGER"), ("skipped_count", "INTEGER"), ("audit_version", "INTEGER")])?;
     seed_default_classification_rules(conn)?;
     discard_outdated_reports(conn)
 }
 
 /// Version des règles de calcul des rapports enregistrés.
-const REPORTS_VERSION: i64 = 1;
+const REPORTS_VERSION: i64 = 2;
 
-/// Les diagnostics et projections calculés avant la v2.1.0 comptaient les
-/// dossiers comme des fichiers et confondaient certains doublons : ils sont
-/// retirés, pour être recalculés à la demande. Sessions, fichiers et matrice
-/// de classification sont conservés.
+/// Mots-clés d'origine de la règle « RH & Paie ».
+const RH_KEYWORDS: &str = "rh;ressources humaines;paie;salaire;arret maladie;carriere;agent;recrutement";
+
+/// Les diagnostics et plans calculés avec d'anciennes règles sont retirés, pour
+/// être recalculés à la demande. Analyses et règles de classement sont gardées.
+///
+/// La règle « RH & Paie » livrée avant la v2.6 exigeait un fichier restreint :
+/// elle ne s'appliquait donc jamais, une fiche de paie étant confidentielle.
+/// Elle est corrigée si elle n'a pas été modifiée depuis.
 fn discard_outdated_reports(conn: &Connection) -> DbResult<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version >= REPORTS_VERSION {
         return Ok(());
     }
-    conn.execute_batch(&format!(
-        "BEGIN;
-         DELETE FROM session_reports;
-         UPDATE scanned_files SET projected_site = NULL, projected_library = NULL,
-             projected_path = NULL, projection_action = NULL, projection_reason = NULL;
-         PRAGMA user_version = {REPORTS_VERSION};
-         COMMIT;"
-    ))?;
+    let tx = conn.unchecked_transaction()?;
+    tx.execute("DELETE FROM session_reports", [])?;
+    tx.execute(
+        "UPDATE scanned_files SET projected_site = NULL, projected_library = NULL, projected_path = NULL,
+             projection_action = NULL, projection_reason = NULL, projection_note = NULL",
+        [],
+    )?;
+    tx.execute(
+        "UPDATE classification_rules SET required_sensitivity = NULL
+         WHERE name = 'RH & Paie' AND target_site = 'SITE-RH' AND required_sensitivity = 'restricted' AND keywords = ?1",
+        params![RH_KEYWORDS],
+    )?;
+    tx.pragma_update(None, "user_version", REPORTS_VERSION)?;
+    tx.commit()?;
     Ok(())
+}
+
+/// Version des contrôles de noms appliqués à une analyse.
+pub const AUDIT_VERSION: i64 = 2;
+
+pub fn audit_version(conn: &Connection, session_id: i64) -> DbResult<i64> {
+    Ok(conn.query_row("SELECT COALESCE(audit_version, 0) FROM sessions WHERE id = ?1", params![session_id], |r| r.get(0))?)
+}
+
+pub fn set_audit_version(conn: &Connection, session_id: i64) -> DbResult<()> {
+    conn.execute("UPDATE sessions SET audit_version = ?1 WHERE id = ?2", params![AUDIT_VERSION, session_id])?;
+    Ok(())
+}
+
+/// Efface les contrôles de noms d'une analyse et liste ses éléments : identifiant,
+/// chemin, et taille pour les fichiers.
+pub fn reset_audit(conn: &Connection, session_id: i64) -> DbResult<Vec<(i64, String, Option<u64>)>> {
+    conn.execute("DELETE FROM audit_issues WHERE session_id = ?1", params![session_id])?;
+    conn.execute("UPDATE scanned_files SET proposed_name = NULL, proposed_path = NULL WHERE session_id = ?1", params![session_id])?;
+    let mut stmt = conn.prepare("SELECT id, relative_path, size_bytes, attributes = 16 FROM scanned_files WHERE session_id = ?1 ORDER BY id")?;
+    let items = stmt
+        .query_map(params![session_id], |r| {
+            let is_dir: bool = r.get(3)?;
+            let size: i64 = r.get(2)?;
+            Ok((r.get(0)?, r.get(1)?, (!is_dir).then(|| u64::try_from(size).unwrap_or(0))))
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(items)
+}
+
+/// Élément que l'analyse n'a pas pu lire. `reason` : `denied`, `missing`,
+/// `content` (nom connu, contenu illisible) ou `other`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct UnreadableItem {
+    pub relative_path: String,
+    pub reason: String,
+}
+
+pub fn save_scan_gaps(conn: &Connection, session_id: i64, unreadable: &[UnreadableItem], skipped: i64) -> DbResult<()> {
+    let tx = conn.unchecked_transaction()?;
+    for item in unreadable {
+        tx.execute(
+            "INSERT INTO unreadable_items (session_id, relative_path, reason) VALUES (?1, ?2, ?3)",
+            params![session_id, item.relative_path, item.reason],
+        )?;
+    }
+    tx.execute(
+        "UPDATE sessions SET unreadable_count = ?1, skipped_count = ?2 WHERE id = ?3",
+        params![unreadable.len() as i64, skipped, session_id],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn list_unreadable_items(conn: &Connection, session_id: i64) -> DbResult<Vec<UnreadableItem>> {
+    let mut stmt = conn.prepare("SELECT relative_path, reason FROM unreadable_items WHERE session_id = ?1 ORDER BY relative_path")?;
+    let items = stmt
+        .query_map(params![session_id], |r| Ok(UnreadableItem { relative_path: r.get(0)?, reason: r.get(1)? }))?
+        .collect::<Result<_, _>>()?;
+    Ok(items)
 }
 
 /// Chemin et nature de tous les éléments d'une session, conformes ou non.
@@ -325,22 +355,28 @@ fn ensure_sensitivity_columns(conn: &Connection) -> DbResult<()> {
     Ok(())
 }
 
-/// Migration sûre : ajoute les colonnes de projection cible si absentes
-/// sur une base existante.
+/// Colonnes de projection cible, ajoutées aux bases existantes.
 fn ensure_projection_columns(conn: &Connection) -> DbResult<()> {
-    let mut stmt = conn.prepare("PRAGMA table_info(scanned_files)")?;
-    let cols: Vec<String> = stmt.query_map([], |r| r.get::<_, String>(1))?.filter_map(|r| r.ok()).collect();
-    drop(stmt);
-    for (name, ddl) in [
-        ("projected_site", "TEXT"),
-        ("projected_library", "TEXT"),
-        ("projected_path", "TEXT"),
-        ("projection_action", "TEXT"),
-        ("projection_reason", "TEXT"),
-    ] {
-        if !cols.iter().any(|c| c == name) {
-            conn.execute(&format!("ALTER TABLE scanned_files ADD COLUMN {name} {ddl}"), [])?;
-        }
+    ensure_columns(
+        conn,
+        "scanned_files",
+        &[
+            ("projected_site", "TEXT"),
+            ("projected_library", "TEXT"),
+            ("projected_path", "TEXT"),
+            ("projection_action", "TEXT"),
+            ("projection_reason", "TEXT"),
+            ("projection_note", "TEXT"),
+        ],
+    )
+}
+
+/// Ajoute à une table existante les colonnes qui lui manquent.
+fn ensure_columns(conn: &Connection, table: &str, columns: &[(&str, &str)]) -> DbResult<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let known: Vec<String> = stmt.query_map([], |r| r.get(1))?.collect::<Result<_, _>>()?;
+    for (name, ddl) in columns.iter().filter(|(name, _)| !known.iter().any(|k| k == name)) {
+        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {name} {ddl}"), [])?;
     }
     Ok(())
 }
@@ -375,7 +411,7 @@ pub fn seed_default_classification_rules(conn: &Connection) -> DbResult<()> {
     }
     type SeedRule = (&'static str, i64, &'static str, Option<&'static str>, &'static str, Option<&'static str>);
     const SEED: &[SeedRule] = &[
-        ("RH & Paie", 10, "rh;ressources humaines;paie;salaire;arret maladie;carriere;agent;recrutement", Some("restricted"), "SITE-RH", None),
+        ("RH & Paie", 10, RH_KEYWORDS, None, "SITE-RH", None),
         ("Comptabilité & Finances", 20, "compta;comptabilite;budget;facture;mandat;titre;rib;iban;tresorerie;finance", None, "SITE-COMPTA", None),
         ("Services à la personne", 30, "service a la personne;services a la personne;social;cias;autonomie;france services;aide a domicile;portage", None, "SITE-SERVICES-PERSONNE", None),
         ("Pôle technique", 30, "technique;voirie;batiment;eau;assainissement;dechet;atelier;patrimoine;travaux;maintenance", None, "SITE-POLE-TECHNIQUE", None),
@@ -504,6 +540,13 @@ CREATE TABLE IF NOT EXISTS session_reports (
     projection_generated_at TEXT,
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+CREATE TABLE IF NOT EXISTS unreadable_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    relative_path TEXT NOT NULL,
+    reason TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_unreadable_session ON unreadable_items(session_id);
 CREATE TABLE IF NOT EXISTS prescan_reports (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id INTEGER REFERENCES sessions(id) ON DELETE CASCADE,
@@ -571,7 +614,8 @@ pub fn get_session(conn: &Connection, session_id: i64) -> DbResult<Option<Sessio
     let mut stmt = conn.prepare(
         "SELECT id, name, source_path, target_site_url, target_library, target_folder,
                 status, created_at, updated_at, completed_at,
-                total_files, total_size_bytes, scanned_files, scanned_size_bytes
+                total_files, total_size_bytes, scanned_files, scanned_size_bytes,
+                unreadable_count, skipped_count
          FROM sessions WHERE id = ?1",
     )?;
     let session = stmt.query_row(params![session_id], map_row_to_session)?;
@@ -582,7 +626,8 @@ pub fn list_sessions(conn: &Connection) -> DbResult<Vec<Session>> {
     let mut stmt = conn.prepare(
         "SELECT id, name, source_path, target_site_url, target_library, target_folder,
                 status, created_at, updated_at, completed_at,
-                total_files, total_size_bytes, scanned_files, scanned_size_bytes
+                total_files, total_size_bytes, scanned_files, scanned_size_bytes,
+                unreadable_count, skipped_count
          FROM sessions ORDER BY id",
     )?;
     let sessions: Vec<Session> = stmt
@@ -638,6 +683,7 @@ fn delete_session_data(tx: &rusqlite::Transaction<'_>, session_id: i64) -> DbRes
         "DELETE FROM prescan_reports WHERE session_id = ?1",
         params![session_id],
     )?;
+    tx.execute("DELETE FROM unreadable_items WHERE session_id = ?1", params![session_id])?;
     let scanned_files = tx.execute(
         "DELETE FROM scanned_files WHERE session_id = ?1",
         params![session_id],
@@ -737,6 +783,8 @@ fn map_row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
         total_size_bytes: row.get(11)?,
         scanned_files: row.get(12)?,
         scanned_size_bytes: row.get(13)?,
+        unreadable_count: row.get(14)?,
+        skipped_count: row.get(15)?,
     })
 }
 
@@ -895,10 +943,10 @@ pub fn get_audit_issues_by_session(
     session_id: i64,
 ) -> DbResult<Vec<AuditIssue>> {
     let mut stmt = conn.prepare(
-        "SELECT a.id, a.file_id, sf.relative_path, a.session_id, a.issue_type, a.severity, a.message, a.suggested_fix, a.created_at, sf.sensitivity_level, sf.sensitivity_reasons
+        "SELECT a.id, a.file_id, sf.relative_path, a.session_id, a.issue_type, a.severity, a.message, sf.proposed_path, a.created_at, sf.sensitivity_level, sf.sensitivity_reasons
          FROM audit_issues a
          INNER JOIN scanned_files sf ON a.file_id = sf.id
-         WHERE a.session_id = ?1 ORDER BY a.created_at",
+         WHERE a.session_id = ?1 ORDER BY sf.relative_path, a.id",
     )?;
     let issues = stmt
         .query_map(params![session_id], |row| {
@@ -921,23 +969,6 @@ pub fn get_audit_issues_by_session(
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(issues)
-}
-
-/// Fichiers d'une session dont le statut d'audit diffère de `ready` (et NON NULL).
-pub fn list_files_to_remediate(conn: &Connection, session_id: i64) -> DbResult<Vec<ScannedFile>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, session_id, relative_path, name, extension, size_bytes,
-                created_at, modified_at, accessed_at, attributes,
-                audit_status, audit_details, proposed_name, proposed_path,
-                sensitivity_level, sensitivity_reasons
-         FROM scanned_files
-         WHERE session_id = ?1 AND audit_status IS NOT NULL AND audit_status != 'ready'
-         ORDER BY id",
-    )?;
-    let files: Vec<ScannedFile> = stmt
-        .query_map(params![session_id], map_row_to_scanned_file)?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(files)
 }
 
 fn parse_audit_status(s: &str) -> DbResult<AuditStatus> {
@@ -1137,6 +1168,7 @@ pub fn list_files_for_projection(conn: &Connection, session_id: i64) -> DbResult
 }
 
 /// Écrit la projection cible d'un fichier (site, bibliothèque, chemin projeté, action, motif).
+#[allow(clippy::too_many_arguments)]
 pub fn update_file_projection(
     conn: &Connection,
     file_id: i64,
@@ -1145,27 +1177,27 @@ pub fn update_file_projection(
     projected_path: Option<&str>,
     action: Option<&str>,
     reason: Option<&str>,
+    note: Option<&str>,
 ) -> DbResult<()> {
     conn.execute(
-        "UPDATE scanned_files SET projected_site = ?1, projected_library = ?2, projected_path = ?3, projection_action = ?4, projection_reason = ?5 WHERE id = ?6",
-        params![site, library, projected_path, action, reason, file_id],
+        "UPDATE scanned_files SET projected_site = ?1, projected_library = ?2, projected_path = ?3, projection_action = ?4, projection_reason = ?5, projection_note = ?6 WHERE id = ?7",
+        params![site, library, projected_path, action, reason, note, file_id],
     )?;
     Ok(())
 }
 
 /// Ligne du plan de migration cible (export CSV V1.2.1).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct TargetMigrationRow {
     pub relative_path: String,
+    pub size_bytes: i64,
     pub projected_site: Option<String>,
-    // Bibliothèque SharePoint cible (ex. « Documents ») : persistée en base et
-    // exposée pour les futurs écrans ; le CSV V1.2.1 ne l'affiche pas encore.
-    #[allow(dead_code)]
     pub projected_library: Option<String>,
     pub projected_path: Option<String>,
     pub projection_action: Option<String>,
     pub sensitivity_level: String,
     pub projection_reason: Option<String>,
+    pub projection_note: Option<String>,
 }
 
 /// V1.2.4 — Persistance des rapports d'analyse par session.
@@ -1314,26 +1346,31 @@ pub fn list_session_dirs(conn: &Connection, session_id: i64) -> DbResult<Vec<(St
     Ok(dirs)
 }
 
-/// Toutes les lignes du plan de migration cible d'une session (triées par chemin).
-pub fn get_target_migration_rows(conn: &Connection, session_id: i64) -> DbResult<Vec<TargetMigrationRow>> {
-    let has_session: i64 = conn.query_row("SELECT COUNT(*) FROM sessions WHERE id = ?1", params![session_id], |r| r.get(0))?;
-    if has_session == 0 {
-        return Err(DbError::Migration(format!("Session introuvable : {session_id}")));
-    }
+/// Plan proposé pour les fichiers d'une analyse, triés par chemin. `action`
+/// limite la lecture à une catégorie.
+pub fn get_target_migration_rows(conn: &Connection, session_id: i64, action: Option<&str>) -> DbResult<Vec<TargetMigrationRow>> {
     let mut stmt = conn.prepare(
-        "SELECT relative_path, projected_site, projected_library, projected_path, projection_action, sensitivity_level, projection_reason FROM scanned_files WHERE session_id = ?1 AND attributes <> 16 ORDER BY relative_path",
+        "SELECT relative_path, size_bytes, projected_site, projected_library, projected_path, projection_action,
+                sensitivity_level, projection_reason, projection_note
+         FROM scanned_files
+         WHERE session_id = ?1 AND attributes <> 16 AND (?2 IS NULL OR projection_action = ?2)
+         ORDER BY relative_path",
     )?;
-    let rows = stmt.query_map(params![session_id], |row| {
-        Ok(TargetMigrationRow {
-            relative_path: row.get(0)?,
-            projected_site: row.get(1)?,
-            projected_library: row.get(2)?,
-            projected_path: row.get(3)?,
-            projection_action: row.get(4)?,
-            sensitivity_level: row.get::<_, String>(5).unwrap_or_else(|_| "internal".into()),
-            projection_reason: row.get(6)?,
-        })
-    })?.collect::<Result<Vec<_>, _>>()?;
+    let rows = stmt
+        .query_map(params![session_id, action], |row| {
+            Ok(TargetMigrationRow {
+                relative_path: row.get(0)?,
+                size_bytes: row.get(1)?,
+                projected_site: row.get(2)?,
+                projected_library: row.get(3)?,
+                projected_path: row.get(4)?,
+                projection_action: row.get(5)?,
+                sensitivity_level: row.get(6)?,
+                projection_reason: row.get(7)?,
+                projection_note: row.get(8)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
     Ok(rows)
 }
 
@@ -1355,153 +1392,36 @@ pub fn insert_rename_rule(conn: &Connection, rule: &RenameRule) -> DbResult<i64>
     Ok(conn.last_insert_rowid())
 }
 
-/// Ligne d'export CSV (Lot 3) : un fichier audité joint à son anomalie
-/// éventuelle. Les fichiers sans anomalie (`ready`, sans ligne dans
-/// `audit_issues`) apparaissent une fois avec des champs d'anomalie vides.
+/// Anomalie de nom, telle qu'exportée.
 #[derive(Debug, Clone)]
 pub struct AuditExportRow {
     pub relative_path: String,
     pub proposed_path: Option<String>,
-    pub audit_status: Option<String>,
-    pub issue_type: Option<String>,
-    pub severity: Option<String>,
-    pub message: Option<String>,
+    pub issue_type: String,
+    pub severity: String,
     pub sensitivity_level: String,
     pub sensitivity_reasons: Option<String>,
 }
 
-/// Toutes les lignes d'export CSV d'une session (audit + plan de
-/// remédiation) : LEFT JOIN `scanned_files` → `audit_issues`, triées par
-/// `relative_path` puis `audit_issues.id` (ordre déterministe).
 pub fn get_audit_export_rows(conn: &Connection, session_id: i64) -> DbResult<Vec<AuditExportRow>> {
-    let has_session: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM sessions WHERE id = ?1",
-        params![session_id],
-        |row| row.get(0),
-    )?;
-    if has_session == 0 {
-        return Err(DbError::Migration(format!(
-            "Session introuvable : {session_id}"
-        )));
-    }
     let mut stmt = conn.prepare(
-        "SELECT sf.relative_path, sf.proposed_path, sf.audit_status,
-                ai.issue_type, ai.severity, ai.message,
-                sf.sensitivity_level, sf.sensitivity_reasons
-         FROM scanned_files sf
-         LEFT JOIN audit_issues ai ON ai.file_id = sf.id
-         WHERE sf.session_id = ?1
-         ORDER BY sf.relative_path, ai.id",
+        "SELECT sf.relative_path, sf.proposed_path, ai.issue_type, ai.severity, sf.sensitivity_level, sf.sensitivity_reasons
+         FROM audit_issues ai JOIN scanned_files sf ON sf.id = ai.file_id
+         WHERE ai.session_id = ?1 ORDER BY sf.relative_path, ai.id",
     )?;
-    let rows: Vec<AuditExportRow> = stmt
+    let rows = stmt
         .query_map(params![session_id], |row| {
             Ok(AuditExportRow {
                 relative_path: row.get(0)?,
                 proposed_path: row.get(1)?,
-                audit_status: row.get(2)?,
-                issue_type: row.get(3)?,
-                severity: row.get(4)?,
-                message: row.get(5)?,
-                sensitivity_level: row.get::<_, String>(6).unwrap_or_else(|_| "internal".into()),
-                sensitivity_reasons: row.get(7)?,
+                issue_type: row.get(2)?,
+                severity: row.get(3)?,
+                sensitivity_level: row.get(4)?,
+                sensitivity_reasons: row.get(5)?,
             })
         })?
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<_, _>>()?;
     Ok(rows)
-}
-
-fn remediation_mode_as_str(mode: RemediationMode) -> &'static str {
-    match mode {
-        RemediationMode::Copy => "copy",
-        RemediationMode::RenameInPlace => "rename_in_place",
-    }
-}
-
-fn remediation_status_as_str(status: RemediationStatus) -> &'static str {
-    match status {
-        RemediationStatus::Applied => "applied",
-        RemediationStatus::Skipped => "skipped",
-        RemediationStatus::Failed => "failed",
-    }
-}
-
-// API Lot 3 : lecture du journal (tests + futur écran journal d'audit).
-#[allow(dead_code)]
-fn parse_remediation_mode(s: &str) -> DbResult<RemediationMode> {
-    Ok(match s {
-        "copy" => RemediationMode::Copy,
-        "rename_in_place" => RemediationMode::RenameInPlace,
-        _ => return Err(DbError::Migration(format!("Invalid remediation mode: {s}"))),
-    })
-}
-
-#[allow(dead_code)]
-fn parse_remediation_status(s: &str) -> DbResult<RemediationStatus> {
-    Ok(match s {
-        "applied" => RemediationStatus::Applied,
-        "skipped" => RemediationStatus::Skipped,
-        "failed" => RemediationStatus::Failed,
-        _ => return Err(DbError::Migration(format!("Invalid remediation status: {s}"))),
-    })
-}
-
-/// Insère une ligne dans le journal d'exécution (succès comme échec).
-pub fn insert_remediation_log(
-    conn: &Connection,
-    entry: &RemediationLogEntry,
-) -> DbResult<i64> {
-    conn.execute(
-        "INSERT INTO remediation_log (
-            session_id, file_id, relative_path, proposed_path,
-            destination_path, mode, status, message, created_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![
-            entry.session_id,
-            entry.file_id,
-            entry.relative_path,
-            entry.proposed_path,
-            entry.destination_path,
-            remediation_mode_as_str(entry.mode),
-            remediation_status_as_str(entry.status),
-            entry.message,
-            entry.created_at.to_rfc3339(),
-        ],
-    )?;
-    Ok(conn.last_insert_rowid())
-}
-
-/// Journal d'exécution complet d'une session (ordre chronologique).
-// API Lot 3 : lecture du journal (tests + futur écran journal d'audit).
-#[allow(dead_code)]
-pub fn list_remediation_log(
-    conn: &Connection,
-    session_id: i64,
-) -> DbResult<Vec<RemediationLogEntry>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, session_id, file_id, relative_path, proposed_path,
-                destination_path, mode, status, message, created_at
-         FROM remediation_log WHERE session_id = ?1 ORDER BY id",
-    )?;
-    let entries: Vec<RemediationLogEntry> = stmt
-        .query_map(params![session_id], |row| {
-            Ok(RemediationLogEntry {
-                id: row.get(0)?,
-                session_id: row.get(1)?,
-                file_id: row.get(2)?,
-                relative_path: row.get(3)?,
-                proposed_path: row.get(4)?,
-                destination_path: row.get(5)?,
-                mode: parse_remediation_mode(&row.get::<_, String>(6)?)
-                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
-                status: parse_remediation_status(&row.get::<_, String>(7)?)
-                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
-                message: row.get(8)?,
-                created_at: parse_datetime(&row.get::<_, String>(9)?)
-                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(entries)
 }
 
 fn parse_issue_type(s: &str) -> DbResult<AuditIssueType> {
@@ -1553,7 +1473,7 @@ mod tests {
     }
 
     #[test]
-    fn test_remediation_log_roundtrip_et_export_rows() {
+    fn export_des_anomalies() {
         let tmp = NamedTempFile::new().unwrap();
         let conn = init_db(tmp.path().to_str().unwrap()).unwrap();
         let session_id = create_session(&conn, "Lot 3", r"C:\src").unwrap();
@@ -1603,47 +1523,44 @@ mod tests {
             },
         )
         .unwrap();
-        let ready = ScannedFile {
-            relative_path: "propre.txt".to_string(),
-            name: "propre.txt".to_string(),
-            ..file.clone()
-        };
-        let ready_id = insert_scanned_file(&conn, &ready).unwrap();
-        update_file_audit_status(&conn, ready_id, AuditStatus::Ready, None, None, None).unwrap();
-
         let rows = get_audit_export_rows(&conn, session_id).unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].relative_path, "Doc#1.pdf");
+        assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].proposed_path.as_deref(), Some("Doc_1.pdf"));
-        assert_eq!(rows[0].audit_status.as_deref(), Some("invalid_chars"));
-        assert_eq!(rows[0].issue_type.as_deref(), Some("invalid_chars"));
-        assert_eq!(rows[0].severity.as_deref(), Some("error"));
-        assert_eq!(rows[1].relative_path, "propre.txt");
-        assert_eq!(rows[1].issue_type, None);
+        assert_eq!((rows[0].issue_type.as_str(), rows[0].severity.as_str()), ("invalid_chars", "error"));
+        assert!(get_audit_export_rows(&conn, 999_999).unwrap().is_empty());
+        assert_eq!(get_audit_issues_by_session(&conn, session_id).unwrap()[0].suggested_fix.as_deref(), Some("Doc_1.pdf"));
+    }
 
-        assert!(get_audit_export_rows(&conn, 999_999).is_err());
+    #[test]
+    fn mise_a_niveau_des_rapports_et_de_la_regle_rh() {
+        let conn = init_db(":memory:").unwrap();
+        let id = create_session(&conn, "A", "/a").unwrap();
+        save_org_report(&conn, id, "{}", "2026-01-01T00:00:00Z").unwrap();
+        let required = || -> Option<String> {
+            conn.query_row("SELECT required_sensitivity FROM classification_rules WHERE name = 'RH & Paie'", [], |r| r.get(0)).unwrap()
+        };
+        // Base d'une version antérieure, règle d'origine.
+        conn.execute_batch("UPDATE classification_rules SET required_sensitivity = 'restricted' WHERE name = 'RH & Paie'; PRAGMA user_version = 1;").unwrap();
+        prepare(&conn).unwrap();
+        assert_eq!((required(), load_org_report(&conn, id).unwrap()), (None, None));
+        // Règle personnalisée : conservée telle quelle.
+        conn.execute_batch("UPDATE classification_rules SET required_sensitivity = 'restricted', keywords = 'paie' WHERE name = 'RH & Paie'; PRAGMA user_version = 1;").unwrap();
+        prepare(&conn).unwrap();
+        assert_eq!(required().as_deref(), Some("restricted"));
+    }
 
-        insert_remediation_log(
-            &conn,
-            &RemediationLogEntry {
-                id: 0,
-                session_id,
-                file_id: Some(file_id),
-                relative_path: "Doc#1.pdf".to_string(),
-                proposed_path: Some("Doc_1.pdf".to_string()),
-                destination_path: Some(r"C:\dst\Doc_1.pdf".to_string()),
-                mode: RemediationMode::Copy,
-                status: RemediationStatus::Applied,
-                message: None,
-                created_at: now,
-            },
-        )
-        .unwrap();
-        let log = list_remediation_log(&conn, session_id).unwrap();
-        assert_eq!(log.len(), 1);
-        assert_eq!(log[0].mode, RemediationMode::Copy);
-        assert_eq!(log[0].status, RemediationStatus::Applied);
-        assert_eq!(log[0].destination_path.as_deref(), Some(r"C:\dst\Doc_1.pdf"));
+    #[test]
+    fn elements_illisibles_enregistres_puis_supprimes() {
+        let mut conn = init_db(":memory:").unwrap();
+        let id = create_session(&conn, "A", "/a").unwrap();
+        assert_eq!(list_sessions(&conn).unwrap()[0].unreadable_count, None);
+        let items = [UnreadableItem { relative_path: "RH".into(), reason: "denied".into() }];
+        save_scan_gaps(&conn, id, &items, 3).unwrap();
+        let session = &list_sessions(&conn).unwrap()[0];
+        assert_eq!((session.unreadable_count, session.skipped_count), (Some(1), Some(3)));
+        assert_eq!(list_unreadable_items(&conn, id).unwrap(), items);
+        delete_session(&mut conn, id).unwrap();
+        assert_eq!(count_for_session(&conn, "unreadable_items", id), 0);
     }
 
     /// `get_session` lève `QueryReturnedNoRows` quand la session a disparu :
@@ -1707,20 +1624,10 @@ mod tests {
             },
         )
         .unwrap();
-        insert_remediation_log(
-            conn,
-            &RemediationLogEntry {
-                id: 0,
-                session_id: id,
-                file_id: Some(file_id),
-                relative_path: "partiel.txt".to_string(),
-                proposed_path: None,
-                destination_path: None,
-                mode: RemediationMode::Copy,
-                status: RemediationStatus::Applied,
-                message: None,
-                created_at: now,
-            },
+        // Journal d'une version antérieure, qui pouvait appliquer des corrections.
+        conn.execute(
+            "INSERT INTO remediation_log (session_id, file_id, relative_path, mode, status, created_at) VALUES (?1, ?2, 'partiel.txt', 'copy', 'applied', '2026-01-01T00:00:00Z')",
+            params![id, file_id],
         )
         .unwrap();
         id

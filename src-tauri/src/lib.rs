@@ -1,8 +1,8 @@
+mod audit_export;
 mod db;
 mod dlp_scanner;
 mod org_analyzer;
 mod projector;
-mod remediation_exec;
 mod remediator;
 mod secure_db;
 mod sharepoint_audit;
@@ -21,10 +21,9 @@ use tokio::sync::mpsc;
 
 use db::{
     AuditIssue as DbAuditIssue, AuditIssueType as DbAuditIssueType,
-    AuditStatus as DbAuditStatus, IssueSeverity as DbIssueSeverity, RemediationMode, ScannedFile,
+    AuditStatus as DbAuditStatus, IssueSeverity as DbIssueSeverity, ScannedFile,
     Session, SessionStatus,
 };
-use remediation_exec::ApplyRemediationReport;
 use sharepoint_audit::{AuditConfig, ComplianceStatus};
 use smb_scanner::{ScanOptions, ScanProgress, ScannedItem, SmbScanner};
 
@@ -214,82 +213,127 @@ fn to_scanned_file(item: &ScannedItem, session_id: i64) -> ScannedFile {
     }
 }
 
-/// Insère un lot d'éléments en base, dans une seule transaction :
-/// `ScannedFile` + statut d'audit (`update_file_audit_status`) + `AuditIssue`(s)
-/// issus de `sharepoint_audit::check_file`.
-///
-/// Retourne le nombre d'anomalies d'audit insérées dans le lot.
-/// Un échec d'audit unitaire ne fait pas échouer le lot : le fichier est inséré
-/// avec un statut `Blocked` et le détail de l'erreur.
+/// Contrôle le nom et la taille d'un élément, puis enregistre son statut et ses
+/// anomalies. Retourne le nombre d'anomalies.
+fn audit_item(
+    conn: &Connection,
+    config: &AuditConfig,
+    session_id: i64,
+    file_id: i64,
+    relative_path: &str,
+    size_bytes: Option<u64>,
+) -> Result<u64, String> {
+    let failed = |e: db::DbError| format!("Enregistrement du contrôle impossible ({relative_path}) : {e}");
+    let mut audit = match sharepoint_audit::check_file(std::path::Path::new(relative_path), config) {
+        Ok(audit) => audit,
+        Err(e) => {
+            db::update_file_audit_status(conn, file_id, DbAuditStatus::Blocked, Some(&e.to_string()), None, None).map_err(failed)?;
+            return Ok(0);
+        }
+    };
+    if let Some(size) = size_bytes {
+        sharepoint_audit::check_size(&mut audit, size, config);
+    }
+    db::update_file_audit_status(conn, file_id, map_compliance_status(audit.status), None, None, None).map_err(failed)?;
+    for issue in &audit.issues {
+        let row = DbAuditIssue {
+            id: 0,
+            file_id,
+            relative_path: relative_path.to_string(),
+            sensitivity_level: db::SensitivityLevel::Internal,
+            sensitivity_reasons: None,
+            session_id,
+            issue_type: map_issue_type(issue.issue_type),
+            severity: map_issue_severity(issue.severity),
+            message: issue.message.clone(),
+            suggested_fix: None,
+            created_at: Utc::now(),
+        };
+        db::insert_audit_issue(conn, &row).map_err(failed)?;
+    }
+    Ok(audit.issues.len() as u64)
+}
+
+/// Calcule les noms conformes proposés pour les éléments en anomalie. Écrit
+/// seulement dans la base de l'application, jamais dans les fichiers.
+fn propose_names(conn: &Connection, session_id: i64) -> Result<(), String> {
+    let failed = |e: db::DbError| format!("Calcul des noms proposés impossible : {e}");
+    let rules = db::list_rename_rules(conn, session_id).map_err(failed)?;
+    // Toute l'analyse compte : un nom corrigé ne doit pas en rencontrer un autre.
+    let (ids, entries): (Vec<i64>, Vec<remediator::PlanEntry>) =
+        db::list_plan_entries(conn, session_id).map_err(failed)?.into_iter().unzip();
+    let planned = remediator::plan_renames(&entries, &rules);
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    for ((id, entry), proposed) in ids.iter().zip(&entries).zip(&planned) {
+        if *proposed != entry.relative_path {
+            db::update_proposed_path(&tx, *id, proposed.rsplit('/').next(), Some(proposed)).map_err(failed)?;
+        }
+    }
+    db::set_audit_version(&tx, session_id).map_err(failed)?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
+/// Reprend, sans relire le disque, les contrôles d'une analyse faite avant la
+/// v2.6 : un dossier mal nommé y comptait une fois par fichier contenu.
+fn ensure_audit_current(conn: &Connection, session_id: i64) -> Result<(), String> {
+    let failed = |e: db::DbError| format!("Mise à niveau de l'analyse {session_id} impossible : {e}");
+    if db::audit_version(conn, session_id).map_err(failed)? >= db::AUDIT_VERSION {
+        return Ok(());
+    }
+    let config = AuditConfig::default();
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let items = db::reset_audit(&tx, session_id).map_err(failed)?;
+    for (id, path, size) in items {
+        audit_item(&tx, &config, session_id, id, &path, size)?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    propose_names(conn, session_id)
+}
+
+/// Bilan d'un lot enregistré.
+#[derive(Default)]
+struct BatchOutcome {
+    issues: u64,
+    sensitive: u64,
+    /// Fichiers texte dont le contenu n'a pas pu être lu.
+    unreadable: Vec<db::UnreadableItem>,
+}
+
+/// Enregistre un lot dans une seule transaction : fichiers, sensibilité et
+/// anomalies de noms.
 fn flush_batch(
     db: &Mutex<Connection>,
     session_id: i64,
     audit_config: &AuditConfig,
     batch: &[ScannedItem],
-) -> Result<(u64, u64), String> {
-    let mut conn = db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
-    let tx = conn
-        .transaction()
-        .map_err(|e| format!("Échec démarrage transaction : {e}"))?;
-    let mut issues_found: u64 = 0;
-    let mut sensitive_found: u64 = 0;
+) -> Result<BatchOutcome, String> {
+    let conn = db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+    let tx = conn.unchecked_transaction().map_err(|e| format!("Échec démarrage transaction : {e}"))?;
+    let mut outcome = BatchOutcome::default();
     for item in batch {
-        // `check_file` est synchrone et sans I/O : sûr sous le verrou DB (lot borné).
-        // Chemin relatif : celui du poste ou du serveur n'existera pas dans SharePoint.
-        let audit = sharepoint_audit::check_file(std::path::Path::new(&item.relative_path), audit_config);
-        let (audited, audit_error) = match audit {
-            Ok(mut result) => {
-                if !item.is_dir {
-                    sharepoint_audit::check_size(&mut result, item.size_bytes, audit_config);
-                }
-                (Some(result), None)
-            }
-            Err(e) => (None, Some(e.to_string())),
+        let (dlp, content_unreadable) = if item.is_dir {
+            (dlp_scanner::classify_text(&item.relative_path, None), false)
+        } else {
+            dlp_scanner::classify_file(&item.path, &item.relative_path, item.size_bytes)
         };
-        let dlp = crate::dlp_scanner::classify_file(&item.path, &item.relative_path, item.size_bytes);
+        if content_unreadable {
+            outcome.unreadable.push(db::UnreadableItem { relative_path: item.relative_path.clone(), reason: "content".to_string() });
+        }
         if !item.is_dir && dlp.level.rank() >= db::SensitivityLevel::Confidential.rank() {
-            sensitive_found += 1;
+            outcome.sensitive += 1;
         }
         let mut file = to_scanned_file(item, session_id);
         file.sensitivity_level = dlp.level;
         file.sensitivity_reasons = if dlp.reasons.is_empty() { None } else { Some(dlp.reasons.join(";")) };
         let file_id = db::insert_scanned_file(&tx, &file)
             .map_err(|e| format!("Échec insertion {} : {e}", item.relative_path))?;
-        let (status, details, proposed) = match &audited {
-            Some(result) => (
-                map_compliance_status(result.status),
-                None,
-                result.suggested_name.as_deref(),
-            ),
-            None => (DbAuditStatus::Blocked, audit_error.as_deref(), None),
-        };
         db::update_file_sensitivity(&tx, file_id, dlp.level, &dlp.reasons)
             .map_err(|e| format!("Échec sensibilité {} : {e}", item.relative_path))?;
-        db::update_file_audit_status(&tx, file_id, status, details, proposed, None)
-            .map_err(|e| format!("Échec statut audit {} : {e}", item.relative_path))?;
-        let Some(audit) = audited else { continue };
-        for issue in &audit.issues {
-            let db_issue = DbAuditIssue {
-                id: 0,
-                file_id,
-                relative_path: item.relative_path.clone(),
-                sensitivity_level: dlp.level,
-                sensitivity_reasons: file.sensitivity_reasons.clone(),
-                session_id,
-                issue_type: map_issue_type(issue.issue_type),
-                severity: map_issue_severity(issue.severity),
-                message: issue.message.clone(),
-                suggested_fix: issue.suggestion.clone(),
-                created_at: Utc::now(),
-            };
-            db::insert_audit_issue(&tx, &db_issue)
-                .map_err(|e| format!("Échec insertion anomalie {} : {e}", item.relative_path))?;
-            issues_found += 1;
-        }
+        let size = (!item.is_dir).then_some(item.size_bytes);
+        outcome.issues += audit_item(&tx, audit_config, session_id, file_id, &item.relative_path, size)?;
     }
-    tx.commit()
-        .map_err(|e| format!("Échec commit transaction : {e}"))?;
-    Ok((issues_found, sensitive_found))
+    tx.commit().map_err(|e| format!("Échec commit transaction : {e}"))?;
+    Ok(outcome)
 }
 
 /// Lance un scan SMB complet : crée une session en base, parcourt `source_path`
@@ -407,6 +451,7 @@ async fn start_scan(
     let mut batch: Vec<ScannedItem> = Vec::with_capacity(BATCH_SIZE);
     let mut issues_found: u64 = 0;
     let mut sensitive_found: u64 = 0;
+    let mut unreadable: Vec<db::UnreadableItem> = Vec::new();
     let mut outcome: Result<(), String> = Ok(());
 
     // Boucle de consommation : insertion par lots + émission Tauri de la progression.
@@ -417,9 +462,10 @@ async fn start_scan(
                 batch.push(item);
                 if batch.len() >= BATCH_SIZE {
                     match flush_batch(&state.db, session_id, &audit_config, &batch) {
-                        Ok((n, s)) => {
-                            issues_found += n;
-                            sensitive_found += s;
+                        Ok(done) => {
+                            issues_found += done.issues;
+                            sensitive_found += done.sensitive;
+                            unreadable.extend(done.unreadable);
                             batch.clear();
                         }
                         Err(e) => {
@@ -442,7 +488,11 @@ async fn start_scan(
     // Flush final du lot restant (sauf si le scan a déjà échoué en base).
     if outcome.is_ok() && !batch.is_empty() {
         match flush_batch(&state.db, session_id, &audit_config, &batch) {
-            Ok((n, s)) => { issues_found += n; sensitive_found += s; }
+            Ok(done) => {
+                issues_found += done.issues;
+                sensitive_found += done.sensitive;
+                unreadable.extend(done.unreadable);
+            }
             Err(e) => outcome = Err(e),
         }
     }
@@ -482,6 +532,22 @@ async fn start_scan(
                 i64::try_from(stats.scanned_files).unwrap_or(i64::MAX),
                 i64::try_from(stats.scanned_size_bytes).unwrap_or(i64::MAX),
             );
+        }
+        // Ce que l'analyse n'a pas pu lire doit rester visible : sans cela, elle
+        // passerait pour complète.
+        if let Some(stats) = &scan_stats {
+            unreadable.extend(stats.unreadable.iter().cloned());
+            let skipped = i64::try_from(stats.excluded).unwrap_or(i64::MAX);
+            if let Err(e) = db::save_scan_gaps(&conn, session_id, &unreadable, skipped)
+                && outcome.is_ok()
+            {
+                outcome = Err(format!("Enregistrement des éléments illisibles impossible : {e}"));
+            }
+        }
+        if let Err(e) = propose_names(&conn, session_id)
+            && outcome.is_ok()
+        {
+            outcome = Err(e);
         }
         let _ = db::update_session_status(&conn, session_id, final_status);
     }
@@ -876,104 +942,31 @@ fn get_audit_issues(
         .parse()
         .map_err(|_| format!("session_id invalide : {session_id:?}"))?;
     let conn = state.db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+    ensure_audit_current(&conn, id)?;
     db::get_audit_issues_by_session(&conn, id)
         .map_err(|e| format!("Échec anomalies d'audit (session {id}) : {e}"))
 }
 
-/// Prévisualise les corrections (Dry-Run) : génère `proposed_path` pour chaque
-/// fichier en anomalie, résout les collisions, l'écrit en base et retourne les
-/// anomalies avec les suggestions à jour.
-///
-/// # Errors
-/// Erreur si `session_id` n'est pas un entier ou si un accès DB échoue.
+/// Éléments que l'analyse n'a pas pu lire.
 #[tauri::command]
-fn preview_remediation(
-    session_id: String,
-    state: State<'_, AppState>,
-) -> Result<Vec<DbAuditIssue>, String> {
-    let id: i64 = session_id
-        .parse()
-        .map_err(|_| format!("session_id invalide : {session_id:?}"))?;
-    let mut conn = state
-        .db
-        .lock()
-        .map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
-    let rules = db::list_rename_rules(&conn, id)
-        .map_err(|e| format!("Échec règles de renommage (session {id}) : {e}"))?;
-    let files = db::list_files_to_remediate(&conn, id)
-        .map_err(|e| format!("Échec fichiers à corriger (session {id}) : {e}"))?;
-
-    // Le plan porte sur toute la session : un nom corrigé ne doit pas entrer en
-    // conflit avec un fichier déjà conforme.
-    let (entry_ids, entries): (Vec<i64>, Vec<remediator::PlanEntry>) = db::list_plan_entries(&conn, id)
-        .map_err(|e| format!("Échec éléments de la session {id} : {e}"))?
-        .into_iter()
-        .unzip();
-    let mut planned: std::collections::HashMap<i64, String> =
-        entry_ids.into_iter().zip(remediator::plan_renames(&entries, &rules)).collect();
-    let (file_ids, proposed_paths): (Vec<i64>, Vec<String>) =
-        files.iter().filter_map(|f| planned.remove(&f.id).map(|p| (f.id, p))).unzip();
-    let mut committed = false;
-    {
-        if let Ok(tx) = conn.transaction() {
-            for (file_id, proposed_path) in file_ids.iter().zip(proposed_paths.iter()) {
-                let proposed_name = remediator::split_segments(proposed_path)
-                    .last()
-                    .cloned();
-                db::update_proposed_path(
-                    &tx,
-                    *file_id,
-                    proposed_name.as_deref(),
-                    Some(proposed_path.as_str()),
-                )
-                .map_err(|e| format!("Échec proposition {proposed_path} (fichier {file_id}) : {e}"))?;
-            }
-            tx.commit()
-                .map_err(|e| format!("Échec commit propositions (session {id}) : {e}"))?;
-            committed = true;
-        }
-    }
-    if !committed {
-        // Repli hors transaction (création de transaction impossible).
-        for (file_id, proposed_path) in file_ids.iter().zip(proposed_paths.iter()) {
-            let proposed_name = remediator::split_segments(proposed_path)
-                .last()
-                .cloned();
-            db::update_proposed_path(
-                &conn,
-                *file_id,
-                proposed_name.as_deref(),
-                Some(proposed_path.as_str()),
-            )
-            .map_err(|e| format!("Échec proposition {proposed_path} (fichier {file_id}) : {e}"))?;
-        }
-    }
-
-    let mut issues = db::get_audit_issues_by_session(&conn, id)
-        .map_err(|e| format!("Échec anomalies avec propositions (session {id}) : {e}"))?;
-    let proposed_by_file: std::collections::HashMap<i64, String> = file_ids
-        .iter()
-        .cloned()
-        .zip(proposed_paths.iter().cloned())
-        .collect();
-    for issue in &mut issues {
-        if let Some(proposed_path) = proposed_by_file.get(&issue.file_id) {
-            issue.suggested_fix = Some(proposed_path.clone());
-        }
-    }
-    Ok(issues)
+fn list_unreadable_items(session_id: String, state: State<'_, AppState>) -> Result<Vec<db::UnreadableItem>, String> {
+    let id: i64 = session_id.parse().map_err(|_| format!("session_id invalide : {session_id:?}"))?;
+    let conn = state.db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+    db::list_unreadable_items(&conn, id).map_err(|e| format!("Lecture des éléments illisibles impossible : {e}"))
 }
 
-/// Exporte le rapport d'audit et le plan de remédiation d'une session en CSV
-/// (UTF-8 avec BOM, compatible Excel) vers `output_path`.
-/// Colonnes : `relative_path,proposed_path,audit_status,issue_type,severity,message`.
-///
-/// `session_id` arrive en `String` (contrat IPC du Lot 3) et est converti en `i64`.
-/// Retourne le nombre de lignes de données écrites.
-///
-/// # Errors
-/// Erreur si `session_id` est invalide, si la session est introuvable ou si
-/// l'écriture du fichier échoue.
+/// Fichiers du plan relevant d'une catégorie (`arbitrate`, `classify`…).
+#[tauri::command]
+fn list_plan_files(session_id: String, action: String, state: State<'_, AppState>) -> Result<Vec<db::TargetMigrationRow>, String> {
+    let id: i64 = session_id.parse().map_err(|_| format!("session_id invalide : {session_id:?}"))?;
+    if projector::ProjectionAction::parse(&action).is_none() {
+        return Err(format!("Catégorie inconnue : {action}"));
+    }
+    let conn = state.db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+    db::get_target_migration_rows(&conn, id, Some(&action)).map_err(|e| format!("Lecture du plan impossible : {e}"))
+}
+
+/// Exporte les anomalies de noms et les noms proposés (CSV pour Excel).
 #[tauri::command]
 fn export_audit_csv(
     session_id: String,
@@ -987,68 +980,8 @@ fn export_audit_csv(
         return Err("Chemin de sortie vide.".to_string());
     }
     let conn = state.db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
-    remediation_exec::export_audit_csv_to_file(&conn, id, std::path::Path::new(&output_path))
-}
-
-/// Applique les corrections proposées (Lot 3) : copie assainie vers
-/// `target_dir` (`mode = "copy"`) ou renommage sur place
-/// (`mode = "rename_in_place"`), sans écrasement silencieux.
-///
-/// Long et potentiellement bloquant (E/S disque / SMB) : exécuté via
-/// `spawn_blocking` pour ne pas obstruer le runtime async. Le verrou DB
-/// n'est tenu que brièvement (lecture session/fichiers, journalisation
-/// par fichier) et jamais pendant les copies/renommages.
-///
-/// # Errors
-/// Erreur si `session_id`/`mode` sont invalides, si la combinaison
-/// mode/`target_dir` est incohérente, si la session est introuvable ou si
-/// un accès DB échoue. Les erreurs par fichier sont rapportées dans le
-/// bilan (`failed_count`, messages) et journalisées, sans interrompre le lot.
-#[tauri::command]
-async fn apply_remediation(
-    session_id: String,
-    mode: String,
-    target_dir: Option<String>,
-    state: State<'_, AppState>,
-) -> Result<ApplyRemediationReport, String> {
-    let id: i64 = session_id
-        .parse()
-        .map_err(|_| format!("session_id invalide : {session_id:?}"))?;
-    let mode = match mode.as_str() {
-        "copy" => RemediationMode::Copy,
-        "rename_in_place" => RemediationMode::RenameInPlace,
-        other => return Err(format!("mode de remédiation invalide : {other:?}")),
-    };
-    let target = match mode {
-        RemediationMode::Copy => {
-            let dir = target_dir
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| "Un répertoire cible est requis en mode copie.".to_string())?;
-            Some(std::path::PathBuf::from(dir))
-        }
-        RemediationMode::RenameInPlace => {
-            if target_dir.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-                return Err(
-                    "Le mode rename_in_place ne prend pas de répertoire cible.".to_string(),
-                );
-            }
-            None
-        }
-    };
-
-    // Verrouillage unique RAII (v1.2.2) : une seule opération lourde à la fois.
-    let _operation_guard = state.acquire_operation()?;
-
-    // Lecture session/fichiers sous verrou bref, exécution disque hors
-    // verrou dans spawn_blocking, journalisation par fichier (verrou bref).
-    let db = state.db_arc();
-    tokio::task::spawn_blocking(move || {
-        remediation_exec::apply_remediation_for_session(&db, id, mode, target.as_deref())
-    })
-    .await
-    .map_err(|e| format!("Tâche d'application terminée anormalement : {e}"))?
+    ensure_audit_current(&conn, id)?;
+    audit_export::export_audit_csv_to_file(&conn, id, std::path::Path::new(&output_path))
 }
 
 /// V1.2.1 : matrice de classification éditable (pôles -> sites cibles).
@@ -1248,23 +1181,10 @@ fn get_projection_summary(
         .parse()
         .map_err(|_| format!("session_id invalide : {session_id:?}"))?;
     let conn = state.db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
-    let snapshot = db::load_projection_summary(&conn, id)
-        .map_err(|e| format!("Échec lecture résumé projection (session {id}) : {e}"))?;
-    if let Some(json) = snapshot {
-        let summary: projector::ProjectionSummary = serde_json::from_str(&json)
-            .map_err(|e| format!("Résumé projection corrompu (session {id}) : {e}"))?;
-        return Ok(Some(summary));
-    }
-    // Rétrocompatibilité ≤ v1.2.3 : reconstruire depuis les lignes projetées.
-    let rebuilt = projector::rebuild_summary_from_db(&conn, id)?;
-    if let Some(summary) = &rebuilt {
-        // Mise en cache du snapshot reconstruit (best effort).
-        if let Ok(json) = serde_json::to_string(summary)
-            && let Err(e) = db::save_projection_summary(&conn, id, &json, &summary.generated_at.to_rfc3339()) {
-                eprintln!("[NexusMigration] V1.2.4 : cache résumé projection session {id} échoué : {e}");
-        }
-    }
-    Ok(rebuilt)
+    let snapshot = db::load_projection_summary(&conn, id).map_err(|e| format!("Échec lecture du plan (session {id}) : {e}"))?;
+    snapshot
+        .map(|json| serde_json::from_str(&json).map_err(|e| format!("Plan enregistré illisible (session {id}) : {e}")))
+        .transpose()
 }
 
 /// V1.2.1 : exporte le plan de migration cible en CSV (BOM UTF-8).
@@ -1451,9 +1371,9 @@ pub fn run() {
             get_recovery_info,
             list_sensitive_files,
             get_audit_issues,
-            preview_remediation,
             export_audit_csv,
-            apply_remediation,
+            list_unreadable_items,
+            list_plan_files,
             analyze_organization,
             list_classification_rules,
             save_classification_rule,
@@ -1558,6 +1478,39 @@ mod tests {
         assert!(write_pdf_report(Some(&downloads), None, None, "r.pdf", "!!! pas du base64 !!!").is_err());
         assert!(write_pdf_report(Some(&downloads), None, None, "r.pdf", "").is_err());
         assert!(write_pdf_report(None, None, None, "r.pdf", &b64(b"%PDF-x")).is_err());
+    }
+
+    #[test]
+    fn analyse_anterieure_reprise_sans_relire_le_disque() {
+        let conn = db::init_db(":memory:").unwrap();
+        let sid = db::create_session(&conn, "s", "/disparu").unwrap();
+        for (path, attributes) in [("Projet: A", 16), ("Projet: A/ok.txt", 0), ("Projet: A/fin .txt ", 0)] {
+            conn.execute(
+                "INSERT INTO scanned_files (session_id, relative_path, name, size_bytes, created_at, modified_at, attributes) VALUES (?1, ?2, 'n', 5, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', ?3)",
+                rusqlite::params![sid, path, attributes],
+            )
+            .unwrap();
+        }
+        // Ancien contrôle : l'erreur du dossier était répétée sur chaque fichier.
+        conn.execute("INSERT INTO audit_issues (session_id, file_id, issue_type, severity, message) SELECT ?1, id, 'invalid_chars', 'error', 'Character' FROM scanned_files", [sid]).unwrap();
+        for _ in 0..2 {
+            ensure_audit_current(&conn, sid).unwrap();
+            let issues = db::get_audit_issues_by_session(&conn, sid).unwrap();
+            let seen: Vec<_> = issues.iter().map(|i| (i.relative_path.as_str(), i.suggested_fix.as_deref().unwrap())).collect();
+            assert_eq!(seen, [("Projet: A", "Projet_ A"), ("Projet: A/fin .txt ", "Projet_ A/fin .txt")]);
+        }
+    }
+
+    /// Le moteur lit et propose ; seuls ses exports et sa base sont écrits.
+    #[test]
+    fn aucune_commande_ne_modifie_les_fichiers_analyses() {
+        let sources = [include_str!("lib.rs"), include_str!("audit_export.rs"), include_str!("projector.rs"), include_str!("remediator.rs"), include_str!("smb_scanner.rs")];
+        for source in sources {
+            let code = source.split("#[cfg(test)]").next().unwrap();
+            for call in ["fs::rename", "fs::copy", "fs::remove", "set_times"] {
+                assert!(!code.contains(call), "{call}");
+            }
+        }
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use crate::db::UnreadableItem;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -74,6 +75,21 @@ pub struct ScanStats {
     pub scanned_size_bytes: u64,
     pub errors: u64,
     pub excluded: u64,
+    /// Éléments que le parcours n'a pas pu lire.
+    #[serde(skip)]
+    pub unreadable: Vec<UnreadableItem>,
+}
+
+impl ScanStats {
+    fn unreadable(&mut self, root: &Path, path: &Path, error: Option<&std::io::Error>) {
+        let reason = match error.map(std::io::Error::kind) {
+            Some(std::io::ErrorKind::PermissionDenied) => "denied",
+            Some(std::io::ErrorKind::NotFound) => "missing",
+            _ => "other",
+        };
+        self.errors += 1;
+        self.unreadable.push(UnreadableItem { relative_path: normalized_relative(root, path), reason: reason.to_string() });
+    }
 }
 
 /// Progression du scan envoyée au frontend
@@ -294,8 +310,9 @@ fn scan_blocking(
         }
         let entry = match entry {
             Ok(e) => e,
-            Err(_) => {
-                stats.errors += 1;
+            Err(e) => {
+                let path = e.path().unwrap_or(&root).to_path_buf();
+                stats.unreadable(&root, &path, e.io_error());
                 continue;
             }
         };
@@ -303,8 +320,8 @@ fn scan_blocking(
         let name = entry.file_name().to_string_lossy().into_owned();
         let metadata = match entry.metadata() {
             Ok(m) => m,
-            Err(_) => {
-                stats.errors += 1;
+            Err(e) => {
+                stats.unreadable(&root, path, e.io_error());
                 continue;
             }
         };

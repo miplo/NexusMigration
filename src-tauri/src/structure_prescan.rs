@@ -62,6 +62,9 @@ const CATCHALL_CATEGORIES: &[&str] = &[
     "sauvegarde",
     "archives",
     "old",
+    "backup",
+    "temp",
+    "copie de",
 ];
 
 /// Seuil « trop profond » : profondeur relative ≥ 5.
@@ -75,7 +78,7 @@ pub const DORMANT_YEARS: i64 = 5;
 /// fourre-tout. Comparaison sur le nom normalisé (`fold` : minuscules,
 /// accents retirés) : égalité ou préfixe suivi d'un séparateur/non-lettre
 /// (ex. `Divers`, `Archives 2024`, `Vrac-2023`).
-fn is_catchall_name(name: &str) -> Option<&'static str> {
+pub fn is_catchall_name(name: &str) -> Option<&'static str> {
     let folded = fold(name.trim());
     for &cat in CATCHALL_CATEGORIES {
         if folded == cat {

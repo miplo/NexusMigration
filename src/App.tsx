@@ -230,17 +230,6 @@ function App() {
     invoke("cancel_active_scan").catch(fail);
   };
 
-  const simulateFixes = async () => {
-    if (!session) return;
-    const id = session.id;
-    try {
-      patchCurrent(id, { issues: await invoke<AuditIssue[]>("preview_remediation", { sessionId: String(id) }) });
-      notify("good", t("names.simulated"));
-    } catch (e) {
-      fail(e);
-    }
-  };
-
   async function browse() {
     try {
       const picked = await openDialog({ directory: true, defaultPath: path.trim() || undefined, title: t("new.browseTitle") });
@@ -371,6 +360,9 @@ function App() {
       {counts[item] ? <span className={`tabular-nums text-xs ${shown === item ? "text-muted" : "text-white/70"}`}>{formatNumber(counts[item])}</span> : null}
     </button>
   );
+  // Une nouvelle page s'ouvre en haut ; changer d'analyse garde la position.
+  const mainRef = useRef<HTMLElement>(null);
+  useEffect(() => mainRef.current?.scrollTo(0, 0), [shown]);
   const props = session && data ? { session, data, busy, task } : null;
 
   return (
@@ -425,7 +417,7 @@ function App() {
               <Button onClick={dismissUpdate} disabled={updateState === "installing"}>{t("update.later")}</Button>
             </div>
           ) : null}
-          <main className="flex-1 overflow-y-auto">
+          <main ref={mainRef} className="flex-1 overflow-y-auto">
             <header className="sticky top-0 z-30 flex flex-wrap items-center justify-between gap-x-6 gap-y-3 border-b border-line bg-surface px-7 py-3.5">
               <h1 className="text-2xl font-semibold">{t(`nav.${shown}`)}</h1>
               {props && isAnalysisView && sessions ? (
@@ -441,7 +433,7 @@ function App() {
               {shown === "list" && sessions ? <Analyses sessions={sessions} selectedId={selectedId} busy={busy} onOpen={(id) => { if (id !== selectedId) select(id); setView("overview"); }} onDelete={setToDelete} onNew={() => setView("new")} /> : null}
               {props && shown === "overview" ? <Overview {...props} onOpen={setView} onDiagnose={startDiagnostic} onProject={startProjection} /> : null}
               {props && shown === "structure" ? <Structure {...props} /> : null}
-              {props && shown === "names" ? <Names {...props} onSimulate={() => void simulateFixes()} onExport={exportCsv("export_audit_csv", "noms-et-chemins")} /> : null}
+              {props && shown === "names" ? <Names {...props} onExport={exportCsv("export_audit_csv", "noms-et-chemins")} /> : null}
               {props && shown === "sensitive" ? <Sensitive {...props} /> : null}
               {props && shown === "diagnostic" ? <Diagnostic {...props} onRun={startDiagnostic} onExport={exportDiagnostic} /> : null}
               {props && shown === "target" ? <Target {...props} onRun={startProjection} onExport={exportCsv("export_target_migration_csv", "plan-de-migration")} onEditRules={openRules} /> : null}

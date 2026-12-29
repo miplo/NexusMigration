@@ -14,7 +14,7 @@ export function diagnosticMarkdown(org: OrgDiagnosticReport, t: TFunction): stri
     `## ${t("diagnostic.volume")}`,
     "",
     line(t("diagnostic.useful"), `${formatBytes(org.useful_size_bytes)} / ${formatBytes(org.total_size_bytes)}`),
-    line(t("diagnostic.duplicates"), formatBytes(org.rot.duplicate_wasted_bytes)),
+    line(t("diagnostic.duplicates"), formatBytes(org.rot.exclusive_duplicate_bytes)),
     line(t("diagnostic.obsolete"), formatBytes(org.rot.obsolete_bytes)),
     line(t("diagnostic.trivial"), formatBytes(org.rot.trivial_bytes)),
     line(t("diagnostic.restricted"), formatNumber(org.restricted_files)),
@@ -24,7 +24,18 @@ export function diagnosticMarkdown(org: OrgDiagnosticReport, t: TFunction): stri
     "",
     `## ${t("diagnostic.recommendations")}`,
     "",
-    ...(org.recommendations.length === 0 ? [t("diagnostic.noRecommendation")] : org.recommendations.flatMap((r) => [`### ${r.title} (${t(`diagnostic.${r.priority}`)})`, "", r.finding, "", r.action, "", ...r.details.map((d) => `- ${d}`), ""])),
+    ...(org.recommendations.length === 0
+      ? [t("diagnostic.noRecommendation")]
+      : org.recommendations.flatMap((r) => [
+          `### ${t(`advice.${r.kind}.title`)} (${t(`diagnostic.${r.priority}`)})`,
+          "",
+          t(`advice.${r.kind}.body`),
+          "",
+          t("diagnostic.impact", { count: r.impact_files, files: formatNumber(r.impact_files), bytes: formatBytes(r.impact_bytes) }),
+          "",
+          ...r.details.map((d) => `- ${d}`),
+          "",
+        ])),
     "",
   ].join("\n");
 }

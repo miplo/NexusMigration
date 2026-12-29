@@ -10,7 +10,7 @@ export default function VolumeShare({ org }: { org: OrgDiagnosticReport }) {
   return (
     <ShareBar large label={t("diagnostic.volume")} segments={[
       part(t("diagnostic.useful"), org.useful_size_bytes, 1),
-      part(t("diagnostic.duplicates"), org.rot.duplicate_wasted_bytes, 2),
+      part(t("diagnostic.duplicates"), org.rot.exclusive_duplicate_bytes, 2),
       part(t("diagnostic.obsolete"), org.rot.obsolete_bytes, 3),
       part(t("diagnostic.trivial"), org.rot.trivial_bytes, 4),
     ]} />

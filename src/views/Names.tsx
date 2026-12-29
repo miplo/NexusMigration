@@ -2,11 +2,12 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button, DataTable, Empty, inputClass, Loading, Panel, PathText, Segments, SeverityBadge } from "../components/ui";
 import type { ViewProps } from "../lib/analysis";
+import { issueDetail } from "../lib/issues";
 import type { AuditIssueType, IssueSeverity } from "../types/migration";
 
 const SEVERITIES: IssueSeverity[] = ["critical", "error", "warning", "info"];
 
-export default function Names({ data, busy, onSimulate, onExport }: ViewProps & { onSimulate: () => void; onExport: () => void }) {
+export default function Names({ data, onExport }: ViewProps & { onExport: () => void }) {
   const { t } = useTranslation();
   const [severity, setSeverity] = useState<IssueSeverity | "all">("all");
   const [type, setType] = useState<AuditIssueType | "all">("all");
@@ -21,19 +22,15 @@ export default function Names({ data, busy, onSimulate, onExport }: ViewProps & 
   const rows = issues.filter((i) => (activeSeverity === "all" || i.severity === activeSeverity) && (activeType === "all" || i.issue_type === activeType));
   return (
     <Panel>
-      <div className="mb-4 flex flex-wrap items-start justify-between gap-3" data-pdf-exclude>
+      <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
         <p className="max-w-prose text-muted">{t("names.intro")}</p>
-        <div className="flex flex-wrap gap-2">
-          <Button onClick={onSimulate} disabled={busy}>{t("names.simulate")}</Button>
-          <Button icon="file" onClick={onExport}>{t("common.exportCsv")}</Button>
-          <Button disabled title={t("names.applyDisabled")}>{t("names.apply")}</Button>
-        </div>
+        <Button icon="file" onClick={onExport}>{t("common.exportCsv")}</Button>
       </div>
       <DataTable
         key={data.sessionId}
         rows={rows}
         rowKey={(i) => i.id}
-        searchText={(i) => `${i.relative_path} ${i.message} ${i.suggested_fix ?? ""}`}
+        searchText={(i) => `${i.relative_path} ${i.suggested_fix ?? ""}`}
         empty={t("table.noMatch")}
         toolbar={
           <>
@@ -54,8 +51,8 @@ export default function Names({ data, busy, onSimulate, onExport }: ViewProps & 
         columns={[
           { key: "path", label: t("fields.path"), className: "w-[36%]", render: (i) => <PathText path={i.relative_path} /> },
           { key: "severity", label: t("fields.severity"), render: (i) => <SeverityBadge severity={i.severity} /> },
-          { key: "problem", label: t("names.problem"), className: "w-[28%]", render: (i) => <><span className="block font-medium">{t(`issueType.${i.issue_type}`)}</span><span className="text-muted">{i.message}</span></> },
-          { key: "fix", label: t("names.fix"), className: "w-[28%]", render: (i) => (i.suggested_fix ? <PathText path={i.suggested_fix} /> : "—") },
+          { key: "problem", label: t("names.problem"), className: "w-[22%]", render: (i) => <><span className="block font-medium">{t(`issueType.${i.issue_type}`)}</span><span className="whitespace-pre-wrap text-muted">{issueDetail(i, t)}</span></> },
+          { key: "fix", label: t("names.fix"), className: "w-[34%]", render: (i) => (i.suggested_fix ? <PathText path={i.suggested_fix} /> : "—") },
         ]}
       />
     </Panel>

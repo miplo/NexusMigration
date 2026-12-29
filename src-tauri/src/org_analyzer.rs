@@ -26,11 +26,11 @@ pub enum OrgRecommendationKind {
 pub struct OrgRecommendation {
     pub kind: OrgRecommendationKind,
     pub priority: OrgPriority,
-    pub title: String,
-    pub finding: String,
-    pub action: String,
     pub impact_bytes: i64,
     pub impact_files: i64,
+    /// Dossiers ou groupes concernés.
+    pub count: i64,
+    /// Emplacements ou noms, les plus importants d'abord.
     pub details: Vec<String>,
 }
 
@@ -45,6 +45,8 @@ pub struct RotBreakdown {
     pub duplicate_wasted_bytes: i64,
     pub confirmed_duplicate_groups: i64,
     pub confirmed_duplicate_wasted_bytes: i64,
+    /// Doublons ni anciens, ni vides : chaque octet n'est compté qu'une fois.
+    pub exclusive_duplicate_bytes: i64,
     pub reclaimable_bytes: i64,
     pub reclaimable_files: i64,
 }
@@ -180,12 +182,6 @@ fn emit_progress(
     }
 }
 
-fn fmt_bytes(b: i64) -> String {
-    let units = ["o", "Kio", "Mio", "Gio", "Tio"];
-    let mut v = b as f64; let mut i = 0;
-    while v >= 1024.0 && i < 4 { v /= 1024.0; i += 1; }
-    if i == 0 { format!("{b} o") } else { format!("{v:.2} {}", units[i]) }
-}
 pub(crate) fn is_trivial_name(name: &str) -> bool {
     let lc = name.to_lowercase();
     lc.starts_with("~$") || lc.ends_with(".tmp") || lc.ends_with(".bak")
@@ -197,11 +193,6 @@ fn split_segments(rel: &str) -> Vec<&str> {
 fn depth_of(rel: &str) -> i64 {
     let segs = split_segments(rel);
     if segs.is_empty() { 0 } else { (segs.len() - 1) as i64 }
-}
-fn is_catchall_segment(seg: &str) -> bool {
-    let lc = seg.to_lowercase();
-    const WORDS: &[&str] = &["divers", "vrac", "a trier", "\u{00e0} trier", "nouveau dossier", "temp", "sauvegarde", "backup", "archives", "old"];
-    WORDS.iter().any(|w| lc == *w) || lc.starts_with("copie de")
 }
 // SHA-256 pur Rust (pas de dépendance sha2 dans le projet).
 #[allow(dead_code)] // Vecteur de test connu ; le streaming disque utilise `Sha256State`.
@@ -477,7 +468,7 @@ fn analyze_rows(sid: i64, source_path: &str, rows: &[FileRow], threshold_days: i
             if f.sensitivity_level == "confidential" { e.4 += 1; }
         }
         for (i, seg) in segs.iter().enumerate() {
-            if i + 1 < segs.len() && is_catchall_segment(seg) {
+            if i + 1 < segs.len() && crate::structure_prescan::is_catchall_name(seg).is_some() {
                 let p = segs[..=i].join("/");
                 let e = catch_map.entry(p).or_insert((0, 0));
                 e.0 += 1; e.1 += f.size_bytes;
@@ -539,6 +530,7 @@ fn analyze_rows_tail(sid: i64, source_path: &str, now: DateTime<Utc>, threshold_
     let mut dup_extra = 0i64; let mut dup_extra_files = 0i64;
     for g in groups.iter().filter(|g| g.confirmed) { for (i, p) in g.paths.iter().enumerate() {
         if i > 0 && !is_trivial.contains(p) && !is_obsolete.contains(p) { dup_extra += g.size_bytes; dup_extra_files += 1; } } }
+    rot.exclusive_duplicate_bytes = dup_extra;
     rot.reclaimable_bytes = rot.trivial_bytes + rot.obsolete_bytes + dup_extra;
     rot.reclaimable_files = rot.trivial_files + rot.obsolete_files + dup_extra_files;
     let useful = (total_bytes - rot.reclaimable_bytes).max(0);
@@ -548,13 +540,14 @@ fn analyze_rows_tail(sid: i64, source_path: &str, now: DateTime<Utc>, threshold_
     top.truncate(10);
     let mut catchall: Vec<CatchallFolder> = catch_map.into_iter().map(|(path, (c, b))| CatchallFolder { path, file_count: c, total_bytes: b }).collect();
     catchall.sort_by(|a, b| b.total_bytes.cmp(&a.total_bytes).then(a.path.cmp(&b.path)));
-    let mut deep_branches: Vec<String> = deep_map.into_iter().map(|(p, c)| format!("{p} ({c} fichiers profonds)")).collect();
-    deep_branches.sort();
+    let mut deep: Vec<(String, i64)> = deep_map.into_iter().collect();
+    deep.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let deep_branches: Vec<String> = deep.into_iter().map(|(path, _)| path).collect();
     let n_files = hist.level_0_2_files + hist.level_3_4_files + hist.level_5_plus_files;
     let avg_depth = if n_files > 0 { depth_sum as f64 / n_files as f64 } else { 0.0 };
     emit_progress(progress, sid, OrgAnalysisStep::Depth, 85.0, total_files_all, total_files_all);
     emit_progress(progress, sid, OrgAnalysisStep::Recommendations, 95.0, total_files_all, total_files_all);
-    let recommendations = build_recommendations(rot, rot_pct, deep_files, &deep_branches, restricted, confidential, sensitive_bytes, &catchall, &groups, threshold_days);
+    let recommendations = build_recommendations(rot, rot_pct, deep_files, &deep_branches, restricted + confidential, sensitive_bytes, &catchall, &groups);
     emit_progress(progress, sid, OrgAnalysisStep::Done, 100.0, total_files_all, total_files_all);
     Ok(OrgDiagnosticReport {
         session_id: sid, source_path: source_path.to_string(), generated_at: now,
@@ -568,58 +561,29 @@ fn analyze_rows_tail(sid: i64, source_path: &str, now: DateTime<Utc>, threshold_
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_recommendations(rot: &RotBreakdown, rot_pct: f64, deep_files: i64, deep_branches: &[String], restricted: i64, confidential: i64, sensitive_bytes: i64, catchall: &[CatchallFolder], groups: &[DuplicateGroup], threshold_days: i64) -> Vec<OrgRecommendation> {
+fn build_recommendations(rot: &RotBreakdown, rot_pct: f64, deep_files: i64, deep_branches: &[String], sensitive_files: i64, sensitive_bytes: i64, catchall: &[CatchallFolder], groups: &[DuplicateGroup]) -> Vec<OrgRecommendation> {
     let mut recs = Vec::new();
-    if rot_pct > ROT_THRESHOLD_PCT && rot.reclaimable_bytes > 0 {
-        recs.push(OrgRecommendation {
-            kind: OrgRecommendationKind::RotPurge,
-            priority: if rot_pct >= 20.0 { OrgPriority::High } else { OrgPriority::Medium },
-            title: "Purge / archivage froid ROT avant migration".into(),
-            finding: format!("Volume ROT récupérable : {} ({:.1} % du total) — {} obsolètes (> {} j), {} triviaux, doublons {}", fmt_bytes(rot.reclaimable_bytes), rot_pct, rot.obsolete_files, threshold_days, rot.trivial_files, fmt_bytes(rot.duplicate_wasted_bytes)),
-            action: "Archiver à froid ou supprimer les fichiers ROT (revue métier) avant migration SharePoint : seuls les fichiers utiles seront transférés.".into(),
-            impact_bytes: rot.reclaimable_bytes, impact_files: rot.reclaimable_files,
-            details: vec![format!("Obsolètes : {} / {}", rot.obsolete_files, fmt_bytes(rot.obsolete_bytes)), format!("Triviaux : {} / {}", rot.trivial_files, fmt_bytes(rot.trivial_bytes)), format!("Doublons : {} groupes / {}", rot.duplicate_groups, fmt_bytes(rot.duplicate_wasted_bytes))],
-        });
+    let mut push = |kind, priority, impact_bytes, impact_files, count: usize, details: Vec<String>| {
+        recs.push(OrgRecommendation { kind, priority, impact_bytes, impact_files, count: count as i64, details });
+    };
+    if sensitive_files > 0 {
+        push(OrgRecommendationKind::DlpPartition, OrgPriority::High, sensitive_bytes, sensitive_files, 0, Vec::new());
+    }
+    if rot_pct > ROT_THRESHOLD_PCT && rot.obsolete_files + rot.trivial_files > 0 {
+        let priority = if rot_pct >= 20.0 { OrgPriority::High } else { OrgPriority::Medium };
+        push(OrgRecommendationKind::RotPurge, priority, rot.obsolete_bytes + rot.trivial_bytes, rot.obsolete_files + rot.trivial_files, 0, Vec::new());
     }
     if deep_files > 0 {
-        recs.push(OrgRecommendation {
-            kind: OrgRecommendationKind::FlattenDeepTree, priority: OrgPriority::High,
-            title: "Aplatir les arborescences profondes (depth ≥ 5)".into(),
-            finding: format!("{deep_files} fichiers au-delà de 5 niveaux — trop imbriqués pour SharePoint Online."),
-            action: "Remplacer les sous-dossiers profonds par des colonnes de métadonnées SharePoint ; ne conserver que 2-3 niveaux.".into(),
-            impact_bytes: 0, impact_files: deep_files, details: deep_branches.iter().take(5).cloned().collect(),
-        });
-    }
-    if restricted > 0 || confidential > 0 {
-        recs.push(OrgRecommendation {
-            kind: OrgRecommendationKind::DlpPartition, priority: OrgPriority::High,
-            title: "Cloisonner les données sensibles (RGPD / DLP)".into(),
-            finding: format!("{restricted} restreints / {confidential} confidentiels ({})", fmt_bytes(sensitive_bytes)),
-            action: "Créer des sites dédiés isolés (SITE-RH / SITE-COMPTA), partage externe désactivé.".into(),
-            impact_bytes: sensitive_bytes, impact_files: restricted + confidential,
-            details: vec!["SITE-RH".into(), "SITE-COMPTA".into()],
-        });
+        push(OrgRecommendationKind::FlattenDeepTree, OrgPriority::High, 0, deep_files, deep_branches.len(), deep_branches.iter().take(5).cloned().collect());
     }
     if !catchall.is_empty() {
-        let details: Vec<String> = catchall.iter().map(|c| format!("{} ({} fichiers, {})", c.path, c.file_count, fmt_bytes(c.total_bytes))).collect();
-        recs.push(OrgRecommendation {
-            kind: OrgRecommendationKind::CatchallCleanup, priority: OrgPriority::Medium,
-            title: "Assainir les dossiers fourre-tout".into(),
-            finding: format!("{} dossier(s) fourre-tout détectés.", catchall.len()),
-            action: "Reclasser le contenu par métier avant transfert ; interdire les dossiers génériques dans la cible.".into(),
-            impact_bytes: catchall.iter().map(|c| c.total_bytes).sum(), impact_files: catchall.iter().map(|c| c.file_count).sum(), details,
-        });
+        let details = catchall.iter().take(5).map(|c| c.path.clone()).collect();
+        push(OrgRecommendationKind::CatchallCleanup, OrgPriority::Medium, catchall.iter().map(|c| c.total_bytes).sum(), catchall.iter().map(|c| c.file_count).sum(), catchall.len(), details);
     }
     let confirmed: Vec<&DuplicateGroup> = groups.iter().filter(|g| g.confirmed).collect();
     if !confirmed.is_empty() {
-        let details: Vec<String> = confirmed.iter().take(5).map(|g| format!("{} ×{} ({} chacun, {} gaspillés)", g.file_name, g.count, fmt_bytes(g.size_bytes), fmt_bytes(g.wasted_bytes))).collect();
-        recs.push(OrgRecommendation {
-            kind: OrgRecommendationKind::Deduplicate, priority: OrgPriority::Medium,
-            title: "Dédoublonner les copies exactes (SHA-256)".into(),
-            finding: format!("{} groupes confirmés : {} gaspillés.", confirmed.len(), fmt_bytes(rot.confirmed_duplicate_wasted_bytes)),
-            action: "Ne migrer qu'une copie par groupe confirmé.".into(),
-            impact_bytes: rot.confirmed_duplicate_wasted_bytes, impact_files: confirmed.iter().map(|g| g.count - 1).sum::<i64>(), details,
-        });
+        let details = confirmed.iter().take(5).map(|g| format!("{} ×{}", g.file_name, g.count)).collect();
+        push(OrgRecommendationKind::Deduplicate, OrgPriority::Medium, rot.confirmed_duplicate_wasted_bytes, confirmed.iter().map(|g| g.count - 1).sum(), confirmed.len(), details);
     }
     recs
 }
@@ -645,6 +609,8 @@ mod tests {
         assert_eq!(r.rot.trivial_files, 1);
         assert_eq!(r.rot.reclaimable_bytes, 200);
         assert_eq!(r.useful_size_bytes, 200);
+        // Les parts affichées couvrent le volume total, sans double compte.
+        assert_eq!(r.useful_size_bytes + r.rot.exclusive_duplicate_bytes + r.rot.obsolete_bytes + r.rot.trivial_bytes, r.total_size_bytes);
     }
     #[test] fn doublons_non_verifies_non_recuperables() {
         // Fichiers illisibles, ou trop gros pour être comparés.
@@ -682,7 +648,7 @@ mod tests {
         assert!(r.recommendations.iter().any(|x| x.kind == OrgRecommendationKind::FlattenDeepTree));
         assert!(r.recommendations.iter().any(|x| x.kind == OrgRecommendationKind::DlpPartition));
         assert!(r.recommendations.iter().any(|x| x.kind == OrgRecommendationKind::CatchallCleanup));
-        assert!(r.recommendations.iter().all(|x| !x.finding.is_empty()));
+        assert!(r.recommendations.iter().all(|x| x.impact_files > 0));
     }
     #[test] fn sha256_vecteur_connu() {
         assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");

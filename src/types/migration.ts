@@ -37,6 +37,10 @@ export interface Session {
   total_size_bytes: number;
   scanned_files: number;
   scanned_size_bytes: number;
+  /** Éléments non lus ; `null` pour une analyse antérieure à la v2.6. */
+  unreadable_count: number | null;
+  /** Éléments ignorés (cachés, temporaires) ; `null` avant la v2.6. */
+  skipped_count: number | null;
 }
 
 /**
@@ -132,44 +136,6 @@ export interface RenameRule {
   created_at: string;
 }
 
-/** `RemediationMode` (Rust, Lot 3) — `#[serde(rename_all = "snake_case")]`. */
-export type RemediationMode = "copy" | "rename_in_place";
-
-/** `RemediationStatus` (Rust, Lot 3). */
-export type RemediationStatus = "applied" | "skipped" | "failed";
-
-/**
- * `RemediationOutcome` (Rust `remediation_exec::RemediationOutcome`, Lot 3).
- * Retourné par la commande `apply_remediation` pour chaque fichier traité.
- */
-export interface RemediationOutcome {
-  file_id: number;
-  relative_path: string;
-  proposed_path: string | null;
-  destination_path: string | null;
-  status: RemediationStatus;
-  message: string | null;
-}
-
-/** `ApplyRemediationReport` (Rust, Lot 3) — bilan complet d'`apply_remediation`. */
-export interface ApplyRemediationReport {
-  outcomes: RemediationOutcome[];
-  applied_count: number;
-  skipped_count: number;
-  failed_count: number;
-}
-
-/** `SharePointMapping` (Rust). */
-export interface SharePointMapping {
-  id: number;
-  session_id: number;
-  source_path: string;
-  target_site_url: string;
-  target_library: string;
-  target_folder: string | null;
-  created_at: string;
-}
-
 /** Étape A — `OrgPriority` (Rust). */
 export type OrgPriority = "high" | "medium" | "low";
 /** Étape A — `OrgRecommendationKind` (Rust). */
@@ -178,11 +144,10 @@ export type OrgRecommendationKind = "rot_purge" | "flatten_deep_tree" | "dlp_par
 export interface OrgRecommendation {
   kind: OrgRecommendationKind;
   priority: OrgPriority;
-  title: string;
-  finding: string;
-  action: string;
   impact_bytes: number;
   impact_files: number;
+  /** Dossiers ou groupes concernés. */
+  count: number;
   details: string[];
 }
 
@@ -196,6 +161,8 @@ export interface RotBreakdown {
   duplicate_wasted_bytes: number;
   confirmed_duplicate_groups: number;
   confirmed_duplicate_wasted_bytes: number;
+  /** Doublons ni anciens, ni vides : chaque octet n'est compté qu'une fois. */
+  exclusive_duplicate_bytes: number;
   reclaimable_bytes: number;
   reclaimable_files: number;
 }
@@ -292,41 +259,49 @@ export interface ClassificationRule {
   enabled: boolean;
 }
 
-/** V1.2.1 — `ProjectionAction` (Rust `projector::ProjectionAction`). */
-export type ProjectionAction =
-  | "migrate"
-  | "migrate_restricted"
-  | "deduplicate"
-  | "archive_rot"
-  | "review";
+/** Proposition du plan pour un fichier (Rust `projector::ProjectionAction`). */
+export type ProjectionAction = "migrate" | "arbitrate" | "classify" | "examine" | "duplicate" | "empty";
 
-/** V1.2.1 — `ProjectionSiteSummary` (Rust `projector::ProjectionSiteSummary`). */
-export interface ProjectionSiteSummary {
-  target_site: string;
-  total_files: number;
-  total_bytes: number;
-  work_files_count: number;
-  toolbox_files_count: number;
-  other_files_count: number;
-  deduplicated_count: number;
-  rot_archived_count: number;
-  restricted_count: number;
-  unclassified_count: number;
+export interface Tally {
+  files: number;
+  bytes: number;
 }
 
-/** V1.2.1 — `ProjectionSummary` (Rust `projector::ProjectionSummary`). */
-export interface ProjectionSummary {
+/** Fichiers proposés pour un site (Rust `projector::ProjectionSiteSummary`). */
+export interface ProjectionSiteSummary {
+  target_site: string;
+  files: number;
+  bytes: number;
+  confidential: number;
+  restricted: number;
+}
+
+/** Plan proposé (Rust `projector::ProjectionSummary`). */
+export interface ProjectionSummary extends Record<ProjectionAction, Tally> {
   session_id: number;
   generated_at: string;
   sites: ProjectionSiteSummary[];
-  total_files: number;
-  total_bytes: number;
-  deduplicated_count: number;
-  deduplicated_bytes: number;
-  rot_archived_count: number;
-  rot_bytes: number;
-  restricted_count: number;
-  unclassified_count: number;
+  unverified_duplicates: number;
+}
+
+/** Fichier du plan (Rust `db::TargetMigrationRow`). */
+export interface PlanFile {
+  relative_path: string;
+  size_bytes: number;
+  projected_site: string | null;
+  projected_library: string | null;
+  projected_path: string | null;
+  projection_action: ProjectionAction;
+  sensitivity_level: SensitivityLevel;
+  /** Règle, catégories repérées, date ou copie retenue, selon la proposition. */
+  projection_reason: string | null;
+  projection_note: "unverified_large" | "unverified_unreadable" | null;
+}
+
+/** Élément que l'analyse n'a pas pu lire (Rust `db::UnreadableItem`). */
+export interface UnreadableItem {
+  relative_path: string;
+  reason: "denied" | "missing" | "content" | "other";
 }
 
 /** Payload `projection-progress` (Rust `ProjectionProgressPayload`, v1.2.3). */

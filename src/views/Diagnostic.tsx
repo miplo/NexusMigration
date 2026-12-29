@@ -38,10 +38,9 @@ export default function Diagnostic({ data, busy, task, onRun, onExport }: ViewPr
             {org.recommendations.map((r) => (
               <li key={r.kind} className="grid gap-x-6 gap-y-1 py-4 first:pt-0 last:pb-0 md:grid-cols-[1fr_13rem]">
                 <div>
-                  <h3 className="font-semibold">{r.title}</h3>
-                  <p className="mt-1 max-w-prose">{r.action}</p>
-                  <p className="mt-1 max-w-prose text-muted">{r.finding}</p>
-                  {r.details.length > 0 ? <ul className="mt-2 list-inside list-disc text-muted">{r.details.map((d) => <li key={d} className="[overflow-wrap:anywhere]">{d}</li>)}</ul> : null}
+                  <h3 className="font-semibold">{t(`advice.${r.kind}.title`)}</h3>
+                  <p className="mt-1 max-w-prose">{t(`advice.${r.kind}.body`)}</p>
+                  {r.details.length > 0 ? <ul className="mt-2 list-inside list-disc text-muted">{r.details.map((d) => <li key={d} className="[overflow-wrap:anywhere]">{d}</li>)}{r.count > r.details.length ? <li className="list-none text-muted">{t("structure.more", { count: r.count - r.details.length })}</li> : null}</ul> : null}
                 </div>
                 <div className="space-y-1 md:text-right">
                   <Badge tone={PRIORITY_TONE[r.priority]}>{t(`diagnostic.${r.priority}`)}</Badge>
@@ -57,8 +56,7 @@ export default function Diagnostic({ data, busy, task, onRun, onExport }: ViewPr
         <ShareBar label={t("diagnostic.sensitivity")} segments={[
           level(t("level.restricted"), org.restricted_files, "#b42318"),
           level(t("level.confidential"), org.confidential_files, "#d98e04"),
-          level(t("level.internal"), org.internal_files, "#93a1ad"),
-          level(t("level.public"), org.public_files, "#c9d2d9"),
+          level(t("level.internal"), org.internal_files + org.public_files, "#93a1ad"),
         ]} />
       </Panel>
 

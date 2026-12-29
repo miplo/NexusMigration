@@ -86,7 +86,7 @@
     "metrics": "Measuring volumes",
     "duplicates": "Checking duplicates",
     "depth": "Measuring depth",
-    "recommendations": "Writing recommendations",
+    "recommendations": "Writing advice",
     "classifying": "Classifying files",
     "deduplicating": "Checking duplicates",
     "persisting": "Saving the plan",
@@ -106,7 +106,7 @@
   "overview": {
     "volumeTitle": "What is worth migrating",
     "volumeEmptyTitle": "The share to migrate is not known yet",
-    "volumeEmptyBody": "The diagnostic separates useful files from duplicates, obsolete files and files of no value.",
+    "volumeEmptyBody": "The diagnostic separates recent files from duplicates, old files and empty files.",
     "stepsTitle": "Preparing the migration",
     "see": "View",
     "run": "Run",
@@ -119,15 +119,15 @@
     "sensitive_one": "{{files}} file to protect",
     "sensitive_other": "{{files}} files to protect",
     "sensitiveClear": "No sensitive file spotted",
-    "diagnosticTodo": "Measures duplicates and obsolete files, then suggests actions",
-    "diagnostic_one": "{{count}} recommendation",
-    "diagnostic_other": "{{count}} recommendations",
-    "diagnosticClear": "No recommendation",
-    "targetTodo": "Distributes files across SharePoint sites",
-    "target_one": "{{files}} file still to classify",
-    "target_other": "{{files}} files still to classify",
-    "targetClear_one": "Files distributed in {{count}} site",
-    "targetClear_other": "Files distributed across {{count}} sites"
+    "diagnosticTodo": "Measures duplicates and old files, then gives advice",
+    "diagnostic_one": "{{count}} piece of advice",
+    "diagnostic_other": "{{count}} pieces of advice",
+    "diagnosticClear": "No particular advice",
+    "targetTodo": "Suggests a SharePoint site for each recognised file",
+    "target_one": "{{files}} file awaits your decision",
+    "target_other": "{{files}} files await your decision",
+    "targetClear_one": "Files suggested in {{count}} site",
+    "targetClear_other": "Files suggested across {{count}} sites"
   },
   "structure": {
     "root": "(analysed folder)",
@@ -137,7 +137,7 @@
     "dormant": "Unchanged for 5 years",
     "old": "Unchanged for 3 years",
     "deepHelp": "Folders five levels down or more. Move them up: long paths hinder SharePoint and browsing.",
-    "catchallHelp": "Folders with a meaningless name, such as “Misc” or “To sort”. File their content before migrating.",
+    "catchallHelp": "Folders with a meaningless name, such as “Divers”, “Backup” or “Temp”. File their content before migrating.",
     "duplicatesHelp": "Folders with the same name in several places. Check whether they hold the same content. Only names are compared.",
     "dormantHelp": "The date is the folder's own: it changes when an item is added or removed, not when a file is edited.",
     "oldHelp": "Also includes folders unchanged for 5 years. The date is the folder's own, not that of its files.",
@@ -152,16 +152,14 @@
     "more_other": "and {{count}} more"
   },
   "names": {
-    "intro": "Items SharePoint would reject or alter. The simulation suggests a new name without touching any file.",
-    "simulate": "Simulate the fixes",
-    "simulated": "Suggestions computed. No file was changed.",
-    "apply": "Apply the fixes",
-    "applyDisabled": "Disabled since version 1.2.6",
+    "intro": "SharePoint would reject or alter these names. An accepted name is suggested for each; rename in File Explorer if you agree. A badly named folder is reported only once.",
     "problem": "Problem",
     "allProblems": "All problems",
-    "fix": "Suggested fix",
+    "fix": "Suggested name",
     "emptyTitle": "No issue",
-    "emptyBody": "Every name and path in this analysis is accepted by SharePoint."
+    "emptyBody": "Every name and path in this analysis is accepted by SharePoint.",
+    "length": "Path of {{path}} characters, name of {{name}}",
+    "chars": "Rejected: {{list}}"
   },
   "sensitive": {
     "intro": "Files to place in a restricted area.",
@@ -171,8 +169,7 @@
     "limits": "Detection runs on this computer and only categories are stored, never values. Content is read only for small text files (.txt, .csv, .md, .xml, .json, .log). PDF, Word and Excel files are judged on their name and folder: a file missing from this list is therefore not necessarily safe."
   },
   "level": {
-    "public": "Public",
-    "internal": "Internal",
+    "internal": "Nothing spotted",
     "confidential": "Confidential",
     "restricted": "Restricted"
   },
@@ -181,14 +178,14 @@
     "rerun": "Recompute",
     "export": "Export the diagnostic",
     "emptyTitle": "No diagnostic for this analysis",
-    "emptyBody": "The diagnostic measures duplicates, obsolete files and folder depth, then suggests actions. It reads some files again: the share must be reachable.",
+    "emptyBody": "The diagnostic measures duplicates, old files and folder depth, then gives advice. It reads some files again: the share must be reachable.",
     "volume": "Volume breakdown",
-    "useful": "Useful, to migrate",
+    "useful": "Recent",
     "duplicates": "Duplicates",
-    "obsolete": "Obsolete (over 5 years)",
+    "obsolete": "Old (over 5 years)",
     "trivial": "Empty or temporary",
-    "recommendations": "Recommendations",
-    "noRecommendation": "No recommendation: the folder tree is healthy.",
+    "recommendations": "Advice",
+    "noRecommendation": "No particular advice: the folder tree is healthy.",
     "high": "High priority",
     "medium": "Medium priority",
     "low": "Low priority",
@@ -212,32 +209,37 @@
     "noCatchall": "No catch-all folder."
   },
   "target": {
-    "run": "Compute the architecture",
+    "run": "Suggest a plan",
     "rerun": "Recompute",
     "export": "Export the plan (CSV)",
     "rules": "Classification rules",
-    "emptyTitle": "No architecture computed for this analysis",
-    "emptyBody": "Each file is directed to a SharePoint site according to the classification rules, leaving out duplicates and obsolete files.",
-    "summary": "Migration plan",
-    "files": "Files to migrate",
-    "volume": "Volume to migrate",
-    "duplicates": "Duplicates left out",
-    "archived": "Obsolete, to archive",
-    "restricted": "Restricted files",
-    "unclassified": "To classify",
-    "sites": "Breakdown by site",
-    "noSite": "No site.",
+    "emptyTitle": "No plan for this analysis",
+    "emptyBody": "The classification rules suggest a SharePoint site for each recognised file. Health data and doubtful cases are left for you to decide. No file is moved.",
+    "summary": "Suggested plan",
+    "files": "Files in the plan",
+    "restricted": "Restricted",
+    "sites": "Suggested breakdown by site",
+    "noSite": "No destination suggested. Add keywords in the classification rules.",
     "site": "SharePoint site",
-    "work": "Work folders",
-    "toolbox": "Toolbox",
-    "other": "Other",
-    "duplicatesShort": "Duplicates",
-    "archivedShort": "Archived",
-    "restrictedShort": "Restricted",
-    "note": "Restricted files always go to SITE-RH, or to SITE-COMPTA if they relate to accounting, whatever the other rules say."
+    "intro": "This plan is a suggestion to review. NexusMigration does not move, rename or delete any file.",
+    "noFile": "No file in this category.",
+    "proposal": "Suggested destination",
+    "confidential": "Confidential",
+    "reason": {
+      "migrate": "Rule and keywords",
+      "arbitrate": "Spotted by",
+      "examine": "Last modified",
+      "duplicate": "Copy kept"
+    },
+    "note": {
+      "unverified_large": "Possible duplicate, not compared: over 100 MB",
+      "unverified_unreadable": "Possible duplicate, not compared: unreadable file"
+    },
+    "unverified_one": "{{files}} file may be a duplicate: its content could not be compared.",
+    "unverified_other": "{{files}} files may be duplicates: their content could not be compared."
   },
   "rules": {
-    "intro": "A file follows the first enabled rule with a keyword in its path, starting with the lowest priority number. Separate keywords with a semicolon. Changes apply to the next computation.",
+    "intro": "For each file, the rule matching the most keywords in the path wins. If tied, the lowest priority number decides. Separate keywords with a semicolon. Restricted files only follow a rule set to “Restricted”, and health data always remains to be arbitrated. Recompute the plan to apply your changes.",
     "new": "New rule",
     "add": "Add the rule",
     "save": "Save",
@@ -249,8 +251,8 @@
     "subfolder": "Subfolder",
     "keywords": "Keywords",
     "priority": "Priority",
-    "sensitivity": "Required sensitivity",
-    "anySensitivity": "Any",
+    "sensitivity": "Minimum sensitivity",
+    "anySensitivity": "None",
     "enabled": "Enabled"
   },
   "update": {
@@ -284,7 +286,7 @@
     "target": "architecture"
   },
   "help": {
-    "rot": "A file is obsolete if unchanged for over 5 years, of no value if empty or temporary. A duplicate is counted only if its content is identical.",
+    "rot": "A file is called old if unchanged for over 5 years: it may still be useful or have to be kept. A duplicate is counted only if its content is identical. Each file is counted only once.",
     "sensitivity": "Restricted: social security number, health, social care. Confidential: IBAN, banking, payroll and human resources. Other files matched no pattern.",
     "depth": "Number of nested folders above a file. Aim for two or three levels in SharePoint.",
     "catchall": "Folders whose name carries no business meaning, such as “Misc” or “New folder”."
@@ -317,5 +319,59 @@
     "warning": "Warning",
     "error": "Error",
     "critical": "Critical"
+  },
+  "advice": {
+    "rot_purge": {
+      "title": "Have old or empty files reviewed",
+      "body": "Ask the departments concerned what must be kept. An old file may be subject to a retention period: delete nothing without their agreement or, for a public body, without the approval of the archives authority."
+    },
+    "flatten_deep_tree": {
+      "title": "Flatten deep folder trees",
+      "body": "Move up folders beyond five levels, or replace them with columns in SharePoint."
+    },
+    "dlp_partition": {
+      "title": "Protect sensitive data",
+      "body": "Plan sites with restricted access and no external sharing, and decide who may view them."
+    },
+    "catchall_cleanup": {
+      "title": "Sort catch-all folders",
+      "body": "File their content by activity before migrating: their name does not tell what they hold."
+    },
+    "deduplicate": {
+      "title": "Choose one copy per duplicate",
+      "body": "These files have identical content. Check which copy is in use before leaving out the others."
+    }
+  },
+  "gaps": {
+    "title": "Incomplete analysis",
+    "body_one": "{{items}} item could not be read: the figures and the plan are partial.",
+    "body_other": "{{items}} items could not be read: the figures and the plan are partial.",
+    "show": "View the list",
+    "listTitle": "Unread items",
+    "help": "An unread folder hides everything inside it. Request read access, then run the analysis again.",
+    "reason": "Reason",
+    "denied": "Access denied",
+    "missing": "Gone during the analysis, or path too long",
+    "content": "Name known, content unreadable: the search for sensitive data is incomplete",
+    "other": "Read error",
+    "unread": "Unread",
+    "unknown": "Recorded since v2.6",
+    "skipped_one": "{{items}} item skipped",
+    "skipped_other": "{{items}} items skipped",
+    "skippedHelp": "Hidden, system or temporary items are skipped on purpose. They would not be migrated."
+  },
+  "plan": {
+    "migrate": "Suggested destination",
+    "migrateHelp": "A classification rule recognises the file.",
+    "arbitrate": "To arbitrate",
+    "arbitrateHelp": "Health, social or highly sensitive data. No destination is suggested: an authorised person must decide.",
+    "classify": "To classify",
+    "classifyHelp": "No rule recognises these files. Add keywords or choose a destination.",
+    "examine": "To review",
+    "examineHelp": "Unchanged for over 5 years. Check whether to keep, archive or discard them.",
+    "duplicate": "Duplicates",
+    "duplicateHelp": "Same content as another file in the plan.",
+    "empty": "Empty or temporary",
+    "emptyHelp": "Files with no content, or created by software for its own use."
   }
 }

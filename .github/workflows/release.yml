@@ -62,15 +62,18 @@ jobs:
           tagName: v__VERSION__
           releaseName: "NexusMigration v__VERSION__"
           releaseBody: |
-            Interface entièrement repensée.
+            Un plan à relire, jamais appliqué à votre place.
 
-            - Changez d'analyse depuis n'importe quelle page, sans repasser par l'historique.
-            - La structure des dossiers correspond enfin à l'analyse choisie.
-            - Les messages se ferment, et disparaissent d'eux-mêmes sauf en cas d'erreur.
-            - Nouvelle icône ; choix des dossiers et des exports par les fenêtres de Windows.
-            - Recherche et filtres dans les listes ; export PDF plus rapide et mieux paginé.
+            - « Appliquer les corrections » disparaît : l'application ne peut plus copier ni renommer vos fichiers.
+            - Nouvelle catégorie « À arbitrer » pour les données de santé, sociales ou restreintes.
+            - Le plan conserve toute l'arborescence et reprend les noms proposés.
+            - Les dossiers et fichiers non lus sont signalés et listés.
+            - Un dossier mal nommé ne compte plus que pour une anomalie.
+            - Les exports CSV s'ouvrent en colonnes dans Excel.
 
-            **Depuis la v2.0.0, lancez l'installateur `.exe` ci-dessous une fois par-dessus la version installée, sans désinstaller.** Depuis la v2.1.1, la mise à jour est automatique.
+            **Relancez le diagnostic et le plan de vos analyses : les anciens résultats, inexacts, sont retirés.**
+
+            Depuis la v2.0.0, lancez l'installateur `.exe` ci-dessous par-dessus la version installée, sans désinstaller. Depuis la v2.1.1, la mise à jour est automatique.
           releaseDraft: false
           prerelease: false
           includeUpdaterJson: true

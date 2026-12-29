@@ -1,9 +1,12 @@
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
+import { invoke } from "@tauri-apps/api/core";
 import Icon from "../components/Icon";
-import { Button, Empty, Figures, Panel, StatusBadge } from "../components/ui";
+import { Button, DataTable, Empty, Figures, Loading, Modal, Panel, PathText, StatusBadge } from "../components/ui";
 import VolumeShare from "../components/VolumeShare";
 import type { View, ViewProps } from "../lib/analysis";
-import { formatBytes, formatDate, formatNumber } from "../lib/format";
+import { errorText, formatBytes, formatDate, formatNumber } from "../lib/format";
+import type { UnreadableItem } from "../types/migration";
 
 interface Step {
   view: View;
@@ -12,10 +15,45 @@ interface Step {
   run?: () => void;
 }
 
+/** Signale une analyse incomplète, avec la liste de ce qui manque. */
+function UnreadableNotice({ sessionId, count }: { sessionId: number; count: number }) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  const [items, setItems] = useState<UnreadableItem[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const show = () => {
+    setOpen(true);
+    invoke<UnreadableItem[]>("list_unreadable_items", { sessionId: String(sessionId) }).then(setItems).catch((e) => setError(errorText(e)));
+  };
+  return (
+    <section data-pdf-root className="flex flex-wrap items-center gap-4 rounded-lg border border-red-300 bg-red-50 p-5">
+      <Icon name="alert" className="h-6 w-6 text-red-800" />
+      <div className="min-w-0 flex-1">
+        <h2 className="font-semibold">{t("gaps.title")}</h2>
+        <p>{t("gaps.body", { count, items: formatNumber(count) })}</p>
+      </div>
+      <Button onClick={show}>{t("gaps.show")}</Button>
+      {open ? (
+        <Modal wide title={t("gaps.listTitle")} onClose={() => setOpen(false)}>
+          <p className="mb-4 max-w-prose text-muted">{t("gaps.help")}</p>
+          {error ? <p role="alert" className="text-red-800">{error}</p> : items === null ? <Loading /> : (
+            <DataTable rows={items} rowKey={(_, i) => i} searchText={(i) => i.relative_path} empty="" columns={[
+              { key: "path", label: t("fields.path"), render: (i) => <PathText path={i.relative_path || t("structure.root")} /> },
+              { key: "reason", label: t("gaps.reason"), render: (i) => t(`gaps.${i.reason}`) },
+            ]} />
+          )}
+        </Modal>
+      ) : null}
+    </section>
+  );
+}
+
 export default function Overview({ session, data, busy, onOpen, onDiagnose, onProject }: ViewProps & { onOpen: (view: View) => void; onDiagnose: () => void; onProject: () => void }) {
   const { t } = useTranslation();
   const { structure, issues, sensitive, org, projection } = data;
   const folders = structure ? structure.deep_trees.length + structure.fourre_tout_folders.length : 0;
+  // Ce que le plan laisse volontairement à l'utilisateur.
+  const pending = projection ? projection.arbitrate.files + projection.classify.files + projection.examine.files : 0;
   const steps: Step[] = [
     {
       view: "structure",
@@ -40,20 +78,22 @@ export default function Overview({ session, data, busy, onOpen, onDiagnose, onPr
     },
     {
       view: "target",
-      state: projection === undefined ? "loading" : projection === null ? "todo" : projection.unclassified_count > 0 ? "review" : "clear",
-      result: projection === null ? t("overview.targetTodo") : projection && (projection.unclassified_count > 0 ? t("overview.target", { count: projection.unclassified_count, files: formatNumber(projection.unclassified_count) }) : t("overview.targetClear", { count: projection.sites.length })),
+      state: projection === undefined ? "loading" : projection === null ? "todo" : pending > 0 ? "review" : "clear",
+      result: projection === null ? t("overview.targetTodo") : projection && (pending > 0 ? t("overview.target", { count: pending, files: formatNumber(pending) }) : t("overview.targetClear", { count: projection.sites.length })),
       run: onProject,
     },
   ];
 
   return (
     <div className="space-y-5">
+      {session.unreadable_count ? <UnreadableNotice key={session.id} sessionId={session.id} count={session.unreadable_count} /> : null}
       <Panel>
         <Figures items={[
           { label: t("fields.files"), value: formatNumber(session.scanned_files) },
           { label: t("fields.folders"), value: structure ? formatNumber(Math.max(0, structure.total_dirs - 1)) : "…" },
           { label: t("fields.volume"), value: formatBytes(session.scanned_size_bytes) },
           { label: t("fields.date"), value: formatDate(session.created_at) },
+          { label: t("gaps.unread"), value: session.unreadable_count === null ? "—" : formatNumber(session.unreadable_count), note: session.unreadable_count === null ? t("gaps.unknown") : session.skipped_count ? t("gaps.skipped", { count: session.skipped_count, items: formatNumber(session.skipped_count) }) : undefined, help: t("gaps.skippedHelp"), alert: Boolean(session.unreadable_count) },
           { label: t("fields.status"), value: <StatusBadge status={session.status} /> },
         ]} />
       </Panel>
