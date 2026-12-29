@@ -1,0 +1,36 @@
+import { useState } from "react";
+import { useTranslation } from "react-i18next";
+import { DataTable, Empty, LevelBadge, Loading, Panel, PathText, Segments } from "../components/ui";
+import type { ViewProps } from "../lib/analysis";
+
+type Level = "all" | "restricted" | "confidential";
+
+export default function Sensitive({ data }: ViewProps) {
+  const { t } = useTranslation();
+  const [level, setLevel] = useState<Level>("all");
+  const { sensitive } = data;
+  if (!sensitive) return <Panel><Loading /></Panel>;
+  const note = <p className="mt-5 max-w-[90ch] border-t border-line pt-4 text-muted">{t("sensitive.limits")}</p>;
+  if (sensitive.length === 0) return <Panel><Empty title={t("sensitive.emptyTitle")} body={t("sensitive.emptyBody")} />{note}</Panel>;
+  const count = (value: Level) => (value === "all" ? sensitive.length : sensitive.filter((f) => f.sensitivity_level === value).length);
+  const active = count(level) > 0 ? level : "all";
+  return (
+    <Panel>
+      <p className="mb-4 max-w-prose text-muted">{t("sensitive.intro")}</p>
+      <DataTable
+        key={data.sessionId}
+        rows={active === "all" ? sensitive : sensitive.filter((f) => f.sensitivity_level === active)}
+        rowKey={(f) => f.id}
+        searchText={(f) => `${f.relative_path} ${f.sensitivity_reasons ?? ""}`}
+        empty={t("table.noMatch")}
+        toolbar={<Segments label={t("fields.level")} value={active} onChange={setLevel} options={[{ value: "all", label: t("common.all"), count: count("all") }, { value: "restricted", label: t("level.restricted"), count: count("restricted") }, { value: "confidential", label: t("level.confidential"), count: count("confidential") }]} />}
+        columns={[
+          { key: "path", label: t("fields.path"), className: "w-1/2", render: (f) => <PathText path={f.relative_path} /> },
+          { key: "level", label: t("fields.level"), render: (f) => <LevelBadge level={f.sensitivity_level} /> },
+          { key: "reasons", label: t("sensitive.reasons"), render: (f) => (f.sensitivity_reasons ? <PathText path={f.sensitivity_reasons.split(";").join(", ")} /> : "—") },
+        ]}
+      />
+      {note}
+    </Panel>
+  );
+}

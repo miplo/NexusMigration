@@ -1,1 +1,88 @@
 @import "tailwindcss";
+
+@theme static {
+  /* Bleu de classeur et chemise kraft : les deux couleurs de l'icône. */
+  --color-binder: #17354f;
+  --color-binder-soft: #24496a;
+  --color-manila: #f2c14e;
+  --color-surface: #f3f5f7;
+  --color-card: #ffffff;
+  --color-line: #d9e0e6;
+  --color-ink: #17252f;
+  --color-muted: #55646f;
+  --color-action: #1f5f99;
+  --color-action-strong: #184c7b;
+
+  /* Séries de graphiques, contrôlées pour le daltonisme sur fond blanc. */
+  --color-serie-1: #2a6fb0;
+  --color-serie-2: #c9781a;
+  --color-serie-3: #8b4fa3;
+  --color-serie-4: #0f9d86;
+
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+}
+
+html {
+  color-scheme: light;
+}
+
+body {
+  @apply bg-surface text-ink antialiased;
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+button:not(:disabled),
+select:not(:disabled) {
+  cursor: pointer;
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-action);
+  outline-offset: 2px;
+}
+
+.on-binder :focus-visible {
+  outline-color: var(--color-manila);
+}
+
+table {
+  font-variant-numeric: tabular-nums;
+}
+
+/* L'entrée active du menu forme l'onglet d'une chemise : elle a la couleur de
+   la page et s'y raccorde par deux coins inversés. */
+.folder-tab {
+  position: relative;
+  background: var(--color-surface);
+  color: var(--color-ink);
+}
+
+.folder-tab::before,
+.folder-tab::after {
+  content: "";
+  position: absolute;
+  right: 0;
+  width: 10px;
+  height: 10px;
+  pointer-events: none;
+}
+
+.folder-tab::before {
+  top: -10px;
+  background: radial-gradient(circle at 0 0, transparent 9.5px, var(--color-surface) 10px);
+}
+
+.folder-tab::after {
+  bottom: -10px;
+  background: radial-gradient(circle at 0 100%, transparent 9.5px, var(--color-surface) 10px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

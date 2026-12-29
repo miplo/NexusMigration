@@ -7,7 +7,7 @@
 //! côté `lib.rs`) et vérifie le drapeau d'annulation partagé
 //! (`Arc<AtomicBool>`) à chaque itération.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -106,13 +106,9 @@ pub fn prescan_folder_structure(
     }
 
     let root = root_path.to_path_buf();
-    let now = Utc::now();
-    let old_cutoff = now - Duration::days(OLD_YEARS * 365);
-    let dormant_cutoff = now - Duration::days(DORMANT_YEARS * 365);
-
-    // Première passe : collecte des dossiers (chemin relatif, profondeur,
-    // nom de base, date de modification). Annulation vérifiée à chaque entrée.
-    let mut raw: Vec<(String, i64, String, Option<DateTime<Utc>>)> = Vec::new();
+    // Collecte des dossiers (chemin relatif, date de modification).
+    // Annulation vérifiée à chaque entrée.
+    let mut dirs: Vec<(String, Option<DateTime<Utc>>)> = Vec::new();
     // Dossiers cachés (`.git`…) ignorés, comme lors du scan.
     let visible = |e: &walkdir::DirEntry| {
         e.depth() == 0 || !crate::smb_scanner::is_hidden_entry(&e.file_name().to_string_lossy(), e.metadata().ok().as_ref())
@@ -139,25 +135,29 @@ pub fn prescan_folder_structure(
             })
             .collect::<Vec<_>>()
             .join("/");
-        let depth = if rel_str.is_empty() {
-            0
-        } else {
-            rel_str.matches('/').count() as i64 + 1
-        };
-        let base_name = rel
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
         // Vraie date de modification du dossier (conversion SystemTime -> UTC,
         // même helper que `smb_scanner::to_utc`).
         let modified_at = metadata.modified().ok().map(DateTime::from);
-        raw.push((rel_str, depth, base_name, modified_at));
+        dirs.push((rel_str, modified_at));
+    }
+    Ok(analyze_structure(&dirs))
+}
+
+/// Analyse une liste de dossiers déjà connus : chemins relatifs séparés par
+/// `/` (`""` pour la racine) et dates de modification. Aucun accès disque :
+/// sert à la pré-analyse comme à la structure d'une analyse enregistrée.
+pub fn analyze_structure(dirs: &[(String, Option<DateTime<Utc>>)]) -> PrescanResults {
+    let now = Utc::now();
+    let old_cutoff = now - Duration::days(OLD_YEARS * 365);
+    let dormant_cutoff = now - Duration::days(DORMANT_YEARS * 365);
+
+    // Sous-dossiers directs de chaque dossier.
+    let mut children: HashMap<&str, usize> = HashMap::new();
+    for (path, _) in dirs.iter().filter(|(p, _)| !p.is_empty()) {
+        *children.entry(path.rsplit_once('/').map_or("", |(parent, _)| parent)).or_default() += 1;
     }
 
-    // Ensemble des chemins relatifs (pour le comptage des sous-dossiers directs).
-    let all_paths: HashSet<&str> = raw.iter().map(|(p, _, _, _)| p.as_str()).collect();
-
-    let mut entries: Vec<PrescanEntry> = Vec::with_capacity(raw.len());
+    let mut entries: Vec<PrescanEntry> = Vec::with_capacity(dirs.len());
     let mut dormant_folders: Vec<PrescanEntry> = Vec::new();
     let mut old_folders: Vec<PrescanEntry> = Vec::new();
     let mut deep_trees: Vec<PrescanEntry> = Vec::new();
@@ -165,31 +165,14 @@ pub fn prescan_folder_structure(
     // Doublons soupçonnés par nom de base normalisé (minuscules + sans accents).
     let mut by_normalized_name: HashMap<String, Vec<String>> = HashMap::new();
 
-    for (rel_str, depth, base_name, modified_at) in &raw {
-        // Sous-dossiers directs : enfants à profondeur +1 dont le parent est ce dossier.
-        let parent_prefix = if rel_str.is_empty() {
-            String::new()
-        } else {
-            format!("{rel_str}/")
-        };
-        let direct_dir_count = all_paths
-            .iter()
-            .filter(|p| {
-                let p = **p;
-                if parent_prefix.is_empty() {
-                    // Racine : enfants directs = chemins à un seul segment.
-                    !p.is_empty() && !p.contains('/')
-                } else if let Some(rest) = p.strip_prefix(parent_prefix.as_str()) {
-                    !rest.is_empty() && !rest.contains('/')
-                } else {
-                    false
-                }
-            })
-            .count();
+    for (rel_str, modified_at) in dirs {
+        let depth = if rel_str.is_empty() { 0 } else { rel_str.matches('/').count() as i64 + 1 };
+        let base_name = rel_str.rsplit('/').next().unwrap_or_default();
+        let direct_dir_count = children.get(rel_str.as_str()).copied().unwrap_or(0);
 
         let entry_data = PrescanEntry {
             rel_path: rel_str.clone(),
-            depth: *depth,
+            depth,
             direct_dir_count,
             modified_at: *modified_at,
         };
@@ -203,7 +186,7 @@ pub fn prescan_folder_structure(
             }
         }
 
-        if *depth >= DEEP_DEPTH_THRESHOLD {
+        if depth >= DEEP_DEPTH_THRESHOLD {
             deep_trees.push(entry_data.clone());
         }
 
@@ -233,7 +216,7 @@ pub fn prescan_folder_structure(
 
     let total_dirs = entries.len() as u64;
 
-    Ok(PrescanResults {
+    PrescanResults {
         entries,
         potential_duplicates,
         dormant_folders,
@@ -241,7 +224,7 @@ pub fn prescan_folder_structure(
         deep_trees,
         fourre_tout_folders,
         total_dirs,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -320,6 +303,22 @@ mod tests {
             .potential_duplicates
             .iter()
             .any(|(name, paths)| name == "mediatheque" && paths.len() == 2));
+    }
+
+    #[test]
+    fn structure_calculee_depuis_une_liste_de_dossiers() {
+        let old = Utc::now() - Duration::days(6 * 365);
+        let dirs: Vec<_> = ["", "RH", "RH/Vrac", "RH/Paie", "Compta", "Compta/Paie"]
+            .iter()
+            .map(|p| (p.to_string(), (*p == "RH/Paie").then_some(old)))
+            .collect();
+        let r = analyze_structure(&dirs);
+        assert_eq!(r.total_dirs, 6);
+        let count = |p: &str| r.entries.iter().find(|e| e.rel_path == p).unwrap().direct_dir_count;
+        assert_eq!((count(""), count("RH"), count("RH/Vrac")), (2, 2, 0));
+        assert_eq!(r.dormant_folders.iter().map(|e| e.rel_path.as_str()).collect::<Vec<_>>(), ["RH/Paie"]);
+        assert_eq!(r.fourre_tout_folders.len(), 1);
+        assert_eq!(r.potential_duplicates, [("paie".to_string(), vec!["Compta/Paie".to_string(), "RH/Paie".to_string()])]);
     }
 
     #[test]

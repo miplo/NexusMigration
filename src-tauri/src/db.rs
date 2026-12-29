@@ -685,7 +685,7 @@ pub fn recover_interrupted_sessions(conn: &mut Connection) -> DbResult<Vec<i64>>
     for session_id in &interrupted {
         let stats = delete_session_data(&tx, *session_id)?;
         eprintln!(
-            "[NexusMigrate] Récupération v1.2.0 : session interrompue {session_id} \
+            "[NexusMigration] Récupération v1.2.0 : session interrompue {session_id} \
              supprimée (remediation_log={}, audit_issues={}, session_reports={}, scanned_files={}).",
             stats.remediation_log, stats.audit_issues, stats.session_reports, stats.scanned_files
         );
@@ -1283,37 +1283,35 @@ pub fn save_prescan_report(
     Ok(conn.last_insert_rowid())
 }
 
-/// Lit le JSON de la pré-analyse la plus récente (page d'accueil, sans session
-/// sélectionnée). `Ok(None)` si aucune pré-analyse n'a encore été calculée.
-pub fn load_latest_prescan_report(conn: &Connection) -> DbResult<Option<String>> {
+/// Dernière pré-analyse calculée : dossier, date, résultats (JSON).
+pub fn load_latest_prescan_report(conn: &Connection) -> DbResult<Option<(String, String, String)>> {
     let row = conn.query_row(
-        "SELECT results_json FROM prescan_reports ORDER BY generated_at DESC, id DESC LIMIT 1",
+        "SELECT root_path, generated_at, results_json FROM prescan_reports
+         WHERE trim(results_json) <> '' ORDER BY generated_at DESC, id DESC LIMIT 1",
         [],
-        |row| row.get::<_, Option<String>>(0),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     );
     match row {
-        Ok(v) => Ok(v.filter(|s| !s.trim().is_empty())),
+        Ok(v) => Ok(Some(v)),
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
         Err(e) => Err(e.into()),
     }
 }
 
-/// Lit le JSON de la pré-analyse la plus récente liée à une session.
-/// `Ok(None)` si cette session n'a pas de pré-analyse persistée.
-pub fn load_prescan_report_for_session(
-    conn: &Connection,
-    session_id: i64,
-) -> DbResult<Option<String>> {
-    let row = conn.query_row(
-        "SELECT results_json FROM prescan_reports WHERE session_id = ?1 ORDER BY generated_at DESC, id DESC LIMIT 1",
-        params![session_id],
-        |row| row.get::<_, Option<String>>(0),
-    );
-    match row {
-        Ok(v) => Ok(v.filter(|s| !s.trim().is_empty())),
-        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-        Err(e) => Err(e.into()),
+/// Dossiers inventoriés par une analyse, racine comprise.
+pub fn list_session_dirs(conn: &Connection, session_id: i64) -> DbResult<Vec<(String, Option<DateTime<Utc>>)>> {
+    let mut stmt = conn.prepare(
+        "SELECT relative_path, modified_at FROM scanned_files WHERE session_id = ?1 AND attributes = 16 ORDER BY relative_path",
+    )?;
+    let mut dirs = vec![(String::new(), None)];
+    for row in stmt.query_map(params![session_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (path, modified) = row?;
+        if !path.is_empty() {
+            let date = DateTime::parse_from_rfc3339(&modified).ok().map(|d| d.with_timezone(&Utc));
+            dirs.push((path.replace('\\', "/"), date));
+        }
     }
+    Ok(dirs)
 }
 
 /// Toutes les lignes du plan de migration cible d'une session (triées par chemin).
@@ -1807,25 +1805,49 @@ mod tests {
     }
 
     #[test]
+    fn chaque_analyse_a_sa_propre_structure() {
+        let conn = init_db(":memory:").unwrap();
+        let insert = |session: i64, path: &str, attributes: i64| {
+            conn.execute(
+                "INSERT INTO scanned_files (session_id, relative_path, name, size_bytes, created_at, modified_at, attributes)
+                 VALUES (?1, ?2, 'n', 0, '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z', ?3)",
+                params![session, path, attributes],
+            )
+            .unwrap();
+        };
+        let a = create_session(&conn, "A", "/a").unwrap();
+        let b = create_session(&conn, "B", "/b").unwrap();
+        let empty = create_session(&conn, "C", "/c").unwrap();
+        insert(a, "RH", 16);
+        insert(a, "RH/fiche.txt", 0);
+        insert(b, "Compta", 16);
+        insert(b, "Compta/2020", 16);
+        // Une pré-analyse sans rapport ne doit remplacer aucune structure.
+        save_prescan_report(&conn, None, "/autre", "{\"x\":1}", "2026-01-01T00:00:00Z").unwrap();
+        let paths = |id| list_session_dirs(&conn, id).unwrap().into_iter().map(|d| d.0).collect::<Vec<_>>();
+        assert_eq!(paths(a), ["", "RH"]);
+        assert_eq!(paths(b), ["", "Compta", "Compta/2020"]);
+        assert_eq!(paths(empty), [""]);
+        assert!(list_session_dirs(&conn, a).unwrap()[1].1.is_some());
+    }
+
+    #[test]
     fn prescan_reports_roundtrip_et_cascade() {
         let tmp = NamedTempFile::new().unwrap();
         let mut conn = init_db(tmp.path().to_str().unwrap()).unwrap();
         let id = create_session(&conn, "Prescan", r"C:\\src").unwrap();
         // Sans pré-analyse persistée : None partout.
         assert_eq!(load_latest_prescan_report(&conn).unwrap(), None);
-        assert_eq!(load_prescan_report_for_session(&conn, id).unwrap(), None);
         save_prescan_report(&conn, None, r"C:\\src", "{\"prescan\":0}", "2026-01-01T00:00:00Z").unwrap();
         save_prescan_report(&conn, Some(id), r"C:\\src", "{\"prescan\":1}", "2026-01-02T00:00:00Z").unwrap();
         save_prescan_report(&conn, Some(id), r"C:\\src", "{\"prescan\":2}", "2026-01-03T00:00:00Z").unwrap();
         // Dernière en date : pour la session et globalement.
-        assert_eq!(load_prescan_report_for_session(&conn, id).unwrap().as_deref(), Some("{\"prescan\":2}"));
-        assert_eq!(load_latest_prescan_report(&conn).unwrap().as_deref(), Some("{\"prescan\":2}"));
+        assert_eq!(load_latest_prescan_report(&conn).unwrap().map(|r| r.2).as_deref(), Some("{\"prescan\":2}"));
         // Suppression de la session : ses snapshots disparaissent (cascade),
         // le snapshot indépendant (session_id NULL) survit.
         assert!(delete_session(&mut conn, id).unwrap());
-        assert_eq!(load_prescan_report_for_session(&conn, id).unwrap(), None);
         assert_eq!(count_for_session(&conn, "prescan_reports", id), 0);
-        assert_eq!(load_latest_prescan_report(&conn).unwrap().as_deref(), Some("{\"prescan\":0}"));
+        assert_eq!(load_latest_prescan_report(&conn).unwrap().map(|r| r.2).as_deref(), Some("{\"prescan\":0}"));
     }
 
     #[test]

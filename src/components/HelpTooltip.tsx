@@ -74,7 +74,7 @@ export default function HelpTooltip({ text, label }: HelpTooltipProps) {
         }}
         onBlur={() => setOpen(false)}
         onClick={() => setOpen((v) => !v)}
-        className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-neutral-300 bg-white text-[10px] font-bold leading-none text-neutral-500 hover:border-neutral-500 hover:text-neutral-800 focus:outline-none focus:ring-2 focus:ring-neutral-400"
+        className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-line bg-card text-[10px] font-bold leading-none text-muted hover:border-muted hover:text-ink"
       >
         ?
       </button>
@@ -82,7 +82,7 @@ export default function HelpTooltip({ text, label }: HelpTooltipProps) {
         <span
           role="tooltip"
           style={style}
-          className="fixed z-50 max-h-[60vh] overflow-y-auto rounded-lg border border-neutral-200 bg-neutral-900 px-3 py-2 text-xs font-normal leading-relaxed text-white shadow-xl"
+          className="fixed z-50 max-h-[60vh] overflow-y-auto rounded-lg bg-binder px-3 py-2 text-[13px] font-normal leading-relaxed text-white shadow-xl"
         >
           {text}
         </span>

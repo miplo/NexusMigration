@@ -1,4 +1,4 @@
-# NexusMigration — v2.1.1
+# NexusMigration — v2.5.0
 
 **NexusMigration** (by SYNÍR Studio) is a Windows desktop application
 (Tauri v2 · Rust · React 19 · TypeScript) dedicated to **auditing SMB file
@@ -85,41 +85,21 @@ pre-check stage.
 
 ## Interface
 
-- Bilingual **FR / EN** via `i18next` (`src/locales/fr.json`, `en.json`),
-  French by default, no hard-coded strings in components.
-- **UI ergonomics (v1.1.1)** — window opened **maximised by default**
-  (`maximized: true` in `tauri.conf.json`); **independent pagination** on
-  the audit table and DLP table (50 / 100 / 250 / 500 rows per page, 100 by
-  default, per-table page and size); long paths **middle-truncated to 75
-  characters** (`truncateMiddle`, full path on hover via the `title`
-  attribute) with soft wrapping (`break-words`) on affected cells.
-- Sections: SMB/local source + scan tracking, session history (SQLite),
-  audit anomalies, correction simulation, CSV export and correction
-  application with confirmation modal and detailed execution report.
-- **4 exclusive tabs = 4 pages (v1.2.5)** — **History** (default page:
-  scan launch, folder pre-analysis, scan tracking and session history),
-  **Audit** (SharePoint anomalies + DLP sensitive files, correction
-  Dry-Run, CSV export and application), **Diagnostics &
-  Recommendations** (organisational ROT report) and **SharePoint target
-  architecture** (pole projection). Each tab renders only its own page;
-  the collapsible sticky banner (title, FR/EN selector, `?` release-notes
-  button, tab bar) is the only element common to all pages. The Audit /
-  Diagnostics / Architecture tabs stay **greyed out** (`disabled`,
-  explanatory `title` tooltip) until a history row is selected — and the
-  app falls back to History if the selection disappears (e.g. session
-  deletion). A successful scan automatically switches to the Audit page
-  of the new session. Since v1.2.6 each page carries its **pastel colour
-  as the page background** (History soft sky blue, Audit soft yellow,
-  Diagnostics water green, Architecture lavender violet) behind
-  **white/grey content blocks**; the tab buttons and primary actions keep
-  their matching accent colour. In the Audit page the **"Apply fixes"
-  button stays visible but disabled** (v1.2.6). Since v1.2.7 each page can
-  be exported as a **faithful landscape A4 PDF report** (`pdf.*` button) and
-  the home-page **pre-scan result survives restarts** like the other pages.
-  Since v1.2.8 the generated PDF is **saved explicitly in the user's Downloads
-  folder** (backend command `save_pdf_report`, timestamped file name) and the
-  success banner shows the **full path as a clickable link** (open in the
-  default viewer) plus a "Reveal in Explorer" button.
+- Bilingual **FR / EN** (`src/locales/fr.json`, `en.json`), French by default.
+- **Side menu**: *New analysis* and *All analyses*, then the pages of the
+  displayed analysis: overview, folder structure, names and paths, sensitive
+  data, diagnostic, target architecture.
+- **Analysis switcher** in the header of every analysis page: previous / next
+  arrows and a searchable list. Changing analysis keeps the current page.
+- Lists can be searched (case- and accent-insensitive), filtered and paginated.
+- Windows dialogs to pick the folder to analyse and the export destinations.
+- Long operations are shown in the side menu, whatever the page.
+- Each analysis page exports as a landscape A4 PDF in the Downloads folder.
+  Long lists are limited to their first 100 rows, which the report states.
+- "Apply fixes" stays visible but disabled (since v1.2.6).
+
+Source layout: `src/App.tsx` (state and navigation), `src/views` (one file per
+page), `src/components` (shared elements), `src/lib` (formatting, types).
 
 ## Installation & development
 
@@ -166,7 +146,8 @@ npm run tauri build    # Windows executable / NSIS installer
   (and the release notes shipped in the manifest) with **download & install**
   (live progress), defer or dismiss actions.
 
-To publish a release: bump the version, commit, then push a `v<version>` tag.
+To publish a release: bump the version (`node scripts/nouvelle-version.mjs 2.6.0`),
+update `releaseBody` in `release.yml`, commit, then push a `v<version>` tag.
 `.github/workflows/release.yml` tests, builds, signs and publishes the
 installers and `latest.json`. It needs the `TAURI_SIGNING_PRIVATE_KEY` (and
 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) repository secrets, holding the key
@@ -193,6 +174,21 @@ reports are **not** encrypted. The database holds tables `sessions`, `scanned_fi
 [GNU AGPL-3.0](LICENSE).
 
 ## Release notes
+
+### v2.5.0 — Redesigned interface
+
+- New interface: side menu, overview page, and an analysis switcher available on
+  every analysis page. There is no need to return to the history any more.
+- Folder structure now belongs to each analysis: it is computed from its own
+  inventory. The latest pre-scan used to be shown for every analysis.
+- Messages can be closed, and disappear by themselves unless they report an
+  error or a saved file.
+- New application icon, replacing the default Tauri one.
+- Folder and file dialogs replace typed paths.
+- Names and sensitive files can be searched and filtered.
+- A missing folder is reported at once instead of recording a failed analysis.
+- PDF export: much faster on long lists, no row cut between two pages, and the
+  "Open" button works (it was blocked by the application's permissions).
 
 ### v2.1.1 — New signing key
 

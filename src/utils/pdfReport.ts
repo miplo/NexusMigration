@@ -1,5 +1,6 @@
-﻿import { toPng } from "html-to-image";
+import { toCanvas } from "html-to-image";
 import { jsPDF } from "jspdf";
+import { formatDate } from "../lib/format";
 
 /**
  * V1.2.7 — Export PDF paysage fidèle d'une page de l'écran.
@@ -38,6 +39,7 @@ const PAGE_H = 210; // mm
 const MARGIN = 10; // mm
 const HEADER_H = 12; // mm (titre + date)
 const FOOTER_H = 10; // mm (nom app + pagination)
+const BLOCK_GAP = 4; // mm
 
 /**
  * Prédicat d'exclusion des éléments interactifs (boutons, champs, listes
@@ -89,35 +91,49 @@ function timestampedFileName(base: string): string {
   return `${sanitizeFileName(base)}-${stamp}.pdf`;
 }
 
+function context2d(canvas: HTMLCanvasElement): CanvasRenderingContext2D {
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx) throw new Error("Capture impossible.");
+  return ctx;
+}
+
 /**
- * Détecte une image de capture quasi intégralement blanche (moins de 0,5 %
- * de pixels non blancs, échantillonnage par pas de 16 px) : signature du bug
- * v1.2.7 où le filtre inversé ne laissait subsister que fond et bordure.
+ * Capture presque entièrement blanche (moins de 0,5 % de pixels non blancs) :
+ * le contenu n'a pas été rendu, mieux vaut échouer que produire un PDF vide.
  */
-function isNearlyBlank(img: HTMLImageElement): boolean {
-  const canvas = document.createElement("canvas");
-  canvas.width = img.width;
-  canvas.height = img.height;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return false;
-  ctx.drawImage(img, 0, 0);
-  const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  let nonWhite = 0;
+function isNearlyBlank(canvas: HTMLCanvasElement): boolean {
+  const { data } = context2d(canvas).getImageData(0, 0, canvas.width, Math.min(canvas.height, 2000));
+  let inked = 0;
   let sampled = 0;
   for (let i = 0; i < data.length; i += 4 * 16) {
     sampled += 1;
-    if (!(data[i] === 255 && data[i + 1] === 255 && data[i + 2] === 255)) nonWhite += 1;
+    if (data[i] < 250 || data[i + 1] < 250 || data[i + 2] < 250) inked += 1;
   }
-  return sampled > 0 && nonWhite / sampled < 0.005;
+  return sampled > 0 && inked / sampled < 0.005;
 }
 
-function loadImage(src: string): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error("Échec du chargement de la capture."));
-    img.src = src;
-  });
+/**
+ * Remonte la coupe jusqu'au filet qui sépare deux rangées ou, à défaut,
+ * jusqu'à une ligne sans texte : aucune rangée n'est tranchée.
+ */
+function cleanCut(canvas: HTMLCanvasElement, top: number, wanted: number): number {
+  const reach = Math.min(500, wanted - top - 1);
+  const x = Math.round(canvas.width * 0.04);
+  const width = canvas.width - 2 * x;
+  const { data } = context2d(canvas).getImageData(x, wanted - reach, width, reach);
+  let blank: number | null = null;
+  for (let row = reach - 1; row >= 0; row -= 1) {
+    const start = row * width * 4;
+    const [r, g, b] = [data[start], data[start + 1], data[start + 2]];
+    let uniform = true;
+    for (let i = start; uniform && i < start + width * 4; i += 8) {
+      uniform = Math.abs(data[i] - r) + Math.abs(data[i + 1] - g) + Math.abs(data[i + 2] - b) < 9;
+    }
+    if (!uniform) continue;
+    if (r + g + b < 740) return wanted - reach + row + 1;
+    blank ??= wanted - reach + row;
+  }
+  return blank ?? wanted;
 }
 
 /** Pose l'en-tête (titre + date) et le pied de page (app + pagination). */
@@ -134,7 +150,7 @@ function stampHeaderFooter(
   doc.setFont("helvetica", "normal");
   doc.setFontSize(9);
   doc.setTextColor(115, 115, 115);
-  doc.text(`${options.generatedAtLabel} : ${new Date().toLocaleString()}`, PAGE_W - MARGIN, MARGIN + 4, {
+  doc.text(`${options.generatedAtLabel} : ${formatDate(new Date().toISOString())}`, PAGE_W - MARGIN, MARGIN + 4, {
     align: "right",
   });
   doc.setDrawColor(212, 212, 212);
@@ -166,7 +182,6 @@ export async function exportNodesToLandscapePdf(
 
   const doc = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4" });
   let yCursor = contentTop;
-  let isFirstContent = true;
 
   const newPage = () => {
     doc.addPage();
@@ -176,56 +191,25 @@ export async function exportNodesToLandscapePdf(
   for (const node of visible) {
     const rect = node.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) continue;
-    const dataUrl = await toPng(node, {
-      pixelRatio: 2,
-      cacheBust: true,
-      backgroundColor: "#ffffff",
-      // `html-to-image` conserve les nœuds pour lesquels le filtre retourne
-      // `true` : on lui passe donc le prédicat inverse de `isExcluded`
-      // (bug corrigé en v1.2.8 — voir le commentaire de `isExcluded`).
-      filter: isIncluded,
-    });
-    const img = await loadImage(dataUrl);
-    // Garde anti-régression (v1.2.8) : une capture quasi blanche alors que le
-    // bloc contient du texte visible signifie que la capture a échoué (filtre
-    // inversé, styles non résolus…) — mieux vaut échouer explicitement que de
-    // produire un PDF vide trompeur. Le seuil est large pour ne jamais
-    // rejeter un bloc légitimement clair (ex. tableau quasi vide).
-    if (node.innerText.trim() !== "" && isNearlyBlank(img)) {
-      throw new Error("NexusMigrate PDF : capture DOM quasi vide malgré du contenu visible (capture refusée).");
-    }
-    const mmPerPx = contentW / img.width;
-    const renderedH = img.height * mmPerPx;
-
-    // Bloc tenant sur une page : page courante si la place suffit, sinon nouvelle page.
-    if (renderedH <= contentH) {
-      if (!isFirstContent && yCursor + renderedH > contentBottom) newPage();
-      doc.addImage(dataUrl, "PNG", MARGIN, yCursor, contentW, renderedH);
-      yCursor += renderedH;
-      isFirstContent = false;
-      continue;
-    }
-    // Grand bloc : découpage vertical en tranches d'une page (slicing image).
-    const slicePxPerPage = Math.floor(contentH / mmPerPx);
-    if (slicePxPerPage <= 0) continue;
-    let offsetPx = 0;
-    while (offsetPx < img.height) {
-      if (!isFirstContent && yCursor > contentTop) newPage();
-      const sliceH = Math.min(slicePxPerPage, img.height - offsetPx);
-      const canvas = document.createElement("canvas");
-      canvas.width = img.width;
-      canvas.height = sliceH;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) break;
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.drawImage(img, 0, -offsetPx);
-      const sliceMmH = sliceH * mmPerPx;
-      doc.addImage(canvas.toDataURL("image/png"), "PNG", MARGIN, yCursor, contentW, sliceMmH);
-      yCursor += sliceMmH;
-      isFirstContent = false;
-      offsetPx += sliceH;
-      if (offsetPx < img.height) newPage();
+    const canvas = await toCanvas(node, { pixelRatio: 2, backgroundColor: "#ffffff", filter: isIncluded });
+    if (node.innerText.trim() !== "" && isNearlyBlank(canvas)) throw new Error("la page n'a pas pu être capturée.");
+    const mmPerPx = contentW / canvas.width;
+    const pagePx = Math.floor(contentH / mmPerPx);
+    // Un bloc qui tient sur une page n'est jamais coupé.
+    if (yCursor > contentTop && canvas.height * mmPerPx > contentBottom - yCursor) newPage();
+    let top = 0;
+    while (top < canvas.height) {
+      const bottom = canvas.height - top <= pagePx ? canvas.height : cleanCut(canvas, top, top + pagePx);
+      const slice = document.createElement("canvas");
+      slice.width = canvas.width;
+      slice.height = bottom - top;
+      context2d(slice).drawImage(canvas, 0, -top);
+      const height = slice.height * mmPerPx;
+      // JPEG : jsPDF recompresse les PNG en JavaScript, très lentement.
+      doc.addImage(slice.toDataURL("image/jpeg", 0.92), "JPEG", MARGIN, yCursor, contentW, height);
+      yCursor += height + BLOCK_GAP;
+      top = bottom;
+      if (top < canvas.height) newPage();
     }
   }
 

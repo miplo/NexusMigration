@@ -313,6 +313,13 @@ async fn start_scan(
     // Verrouillage unique RAII : libéré automatiquement en fin de fonction
     // (tous les chemins de sortie, erreur et annulation inclus).
     let _operation_guard = state.acquire_operation()?;
+    // Contrôlé avant d'enregistrer quoi que ce soit : une faute de frappe ne doit
+    // pas laisser une analyse en échec. Hors du thread asynchrone, car un partage
+    // injoignable peut mettre du temps à répondre.
+    let root = std::path::PathBuf::from(&source_path);
+    if !tokio::task::spawn_blocking(move || root.is_dir()).await.unwrap_or(false) {
+        return Err(format!("Dossier introuvable ou inaccessible : {source_path}"));
+    }
     // Réarmement du drapeau d'annulation pour ce nouveau scan.
     let cancel = state.cancel_flag()?;
     cancel.store(false, Ordering::SeqCst);
@@ -739,6 +746,9 @@ async fn prescan_folder_structure(
     cancel.store(false, Ordering::SeqCst);
     let root = std::path::PathBuf::from(&root_path);
     let results = tokio::task::spawn_blocking(move || {
+        if !root.is_dir() {
+            return Err(format!("Dossier introuvable ou inaccessible : {}", root.display()));
+        }
         crate::structure_prescan::prescan_folder_structure(&root, &cancel)
     })
     .await
@@ -765,50 +775,81 @@ async fn prescan_folder_structure(
                 &json,
                 chrono::Utc::now().to_rfc3339().as_str(),
             ) {
-                eprintln!("[NexusMigrate] Persistance pré-analyse échouée (racine {root_path}) : {e}");
+                eprintln!("[NexusMigration] Persistance pré-analyse échouée (racine {root_path}) : {e}");
             }
         }
         Err(e) => {
-            eprintln!("[NexusMigrate] Sérialisation pré-analyse échouée (racine {root_path}) : {e}");
+            eprintln!("[NexusMigration] Sérialisation pré-analyse échouée (racine {root_path}) : {e}");
         }
     }
-    Ok(results)
+    Ok(without_entries(results))
 }
 
-/// V1.2.7 — relit la pré-analyse structurelle la plus récente (page d'accueil,
-/// sans session sélectionnée), sans recalcul. `Ok(None)` si aucune pré-analyse
-/// n'a encore été calculée. Même patron que `get_org_report` (v1.2.4).
+/// Dernière pré-analyse rapide, avec le dossier et la date auxquels elle se rapporte.
+#[derive(Debug, Clone, Serialize)]
+pub struct LatestPrescan {
+    pub root_path: String,
+    pub generated_at: String,
+    pub results: crate::structure_prescan::PrescanResults,
+}
+
+/// Retire la liste complète des dossiers, inutile à l'affichage et volumineuse.
+fn without_entries(mut results: crate::structure_prescan::PrescanResults) -> crate::structure_prescan::PrescanResults {
+    results.entries = Vec::new();
+    results
+}
+
+/// Relit la dernière pré-analyse rapide, sans recalcul.
 #[tauri::command]
-fn get_latest_prescan(
-    state: State<'_, AppState>,
-) -> Result<Option<crate::structure_prescan::PrescanResults>, String> {
+fn get_latest_prescan(state: State<'_, AppState>) -> Result<Option<LatestPrescan>, String> {
     let conn = state.db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
-    let json = db::load_latest_prescan_report(&conn)
-        .map_err(|e| format!("Échec lecture pré-analyse : {e}"))?;
-    json.map(|j| {
-        serde_json::from_str(&j).map_err(|e| format!("Pré-analyse persistée corrompue : {e}"))
+    let row = db::load_latest_prescan_report(&conn).map_err(|e| format!("Échec lecture pré-analyse : {e}"))?;
+    row.map(|(root_path, generated_at, json)| {
+        let results = serde_json::from_str(&json).map_err(|e| format!("Pré-analyse persistée corrompue : {e}"))?;
+        Ok(LatestPrescan { root_path, generated_at, results: without_entries(results) })
     })
     .transpose()
 }
 
-/// V1.2.7 — relit la pré-analyse la plus récente liée à une session (même
-/// patron que `get_org_report`). `Ok(None)` si cette session n'a pas de
-/// pré-analyse persistée (le frontend retombe alors sur la dernière globale).
+/// Structure des dossiers d'une analyse, tirée de son propre inventaire : elle
+/// ne dépend d'aucune autre analyse ni de l'accès au partage.
 #[tauri::command]
-fn get_prescan_for_session(
+fn get_session_structure(
     session_id: String,
     state: State<'_, AppState>,
-) -> Result<Option<crate::structure_prescan::PrescanResults>, String> {
-    let id: i64 = session_id
-        .parse()
-        .map_err(|_| format!("session_id invalide : {session_id:?}"))?;
-    let conn = state.db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
-    let json = db::load_prescan_report_for_session(&conn, id)
-        .map_err(|e| format!("Échec lecture pré-analyse (session {id}) : {e}"))?;
-    json.map(|j| {
-        serde_json::from_str(&j).map_err(|e| format!("Pré-analyse corrompue (session {id}) : {e}"))
-    })
-    .transpose()
+) -> Result<crate::structure_prescan::PrescanResults, String> {
+    let id: i64 = session_id.parse().map_err(|_| format!("session_id invalide : {session_id:?}"))?;
+    let dirs = {
+        let conn = state.db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+        db::list_session_dirs(&conn, id).map_err(|e| format!("Échec lecture des dossiers (session {id}) : {e}"))?
+    };
+    Ok(without_entries(crate::structure_prescan::analyze_structure(&dirs)))
+}
+
+/// Enregistre un diagnostic exporté (Markdown ou JSON) à l'emplacement choisi.
+#[tauri::command]
+fn save_text_report(output_path: String, content: String) -> Result<(), String> {
+    let path = std::path::Path::new(&output_path);
+    if !has_extension(path, &["md", "json"]) {
+        return Err("Le diagnostic s'exporte en .md ou .json.".to_string());
+    }
+    std::fs::write(path, content).map_err(|e| format!("Écriture impossible ({output_path}) : {e}"))
+}
+
+fn has_extension(path: &std::path::Path, allowed: &[&str]) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| allowed.iter().any(|a| e.eq_ignore_ascii_case(a)))
+}
+
+/// Ouvre un rapport exporté avec l'application par défaut. Limité aux formats
+/// que NexusMigration produit : l'interface ne peut pas lancer un programme.
+#[tauri::command]
+fn open_report(path: String, app: tauri::AppHandle) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt as _;
+    let file = std::path::Path::new(&path);
+    if !has_extension(file, &["pdf", "csv", "md", "json"]) || !file.is_file() {
+        return Err(format!("Rapport introuvable : {path}"));
+    }
+    app.opener().open_path(path, None::<&str>).map_err(|e| format!("Ouverture impossible : {e}"))
 }
 
 /// Récupère les anomalies d'audit d'une session.
@@ -1166,7 +1207,7 @@ async fn run_target_projection(
                     .map_err(|e| e.to_string())
             })();
             if let Err(msg) = persisted_snapshot {
-                eprintln!("[NexusMigrate] V1.2.4 : échec sauvegarde résumé projection session {sid} : {msg}");
+                eprintln!("[NexusMigration] V1.2.4 : échec sauvegarde résumé projection session {sid} : {msg}");
             }
         }
 
@@ -1220,7 +1261,7 @@ fn get_projection_summary(
         // Mise en cache du snapshot reconstruit (best effort).
         if let Ok(json) = serde_json::to_string(summary)
             && let Err(e) = db::save_projection_summary(&conn, id, &json, &summary.generated_at.to_rfc3339()) {
-                eprintln!("[NexusMigrate] V1.2.4 : cache résumé projection session {id} échoué : {e}");
+                eprintln!("[NexusMigration] V1.2.4 : cache résumé projection session {id} échoué : {e}");
         }
     }
     Ok(rebuilt)
@@ -1317,13 +1358,13 @@ async fn analyze_organization(
                                 &json,
                                 &report.generated_at.to_rfc3339(),
                             ) {
-                                eprintln!("[NexusMigrate] V1.2.4 : échec sauvegarde diagnostic session {sid} : {e}");
+                                eprintln!("[NexusMigration] V1.2.4 : échec sauvegarde diagnostic session {sid} : {e}");
                             }
                         }
-                        Err(msg) => eprintln!("[NexusMigrate] V1.2.4 : {msg}"),
+                        Err(msg) => eprintln!("[NexusMigration] V1.2.4 : {msg}"),
                     }
                 }
-                Err(e) => eprintln!("[NexusMigrate] V1.2.4 : sérialisation diagnostic session {sid} échouée : {e}"),
+                Err(e) => eprintln!("[NexusMigration] V1.2.4 : sérialisation diagnostic session {sid} échouée : {e}"),
             }
         }
         drop(progress_tx);
@@ -1361,6 +1402,7 @@ fn get_org_report(
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         // V2.0.0 — mise à jour automatique signée (plugin updater, canal
         // GitHub Releases) et redémarrage de l'application après installation
         // (plugin process).
@@ -1380,7 +1422,7 @@ pub fn run() {
                     Ok(ids) => {
                         if !ids.is_empty() {
                             eprintln!(
-                                "[NexusMigrate] Récupération v1.2.0 : {} session(s) interrompue(s) \
+                                "[NexusMigration] Récupération v1.2.0 : {} session(s) interrompue(s) \
                                  nettoyée(s) au démarrage : {ids:?}",
                                 ids.len()
                             );
@@ -1389,7 +1431,7 @@ pub fn run() {
                     }
                     Err(e) => {
                         eprintln!(
-                            "[NexusMigrate] Échec de la récupération des sessions interrompues : {e}"
+                            "[NexusMigration] Échec de la récupération des sessions interrompues : {e}"
                         );
                         Vec::new()
                     }
@@ -1423,7 +1465,9 @@ pub fn run() {
             get_projection_summary,
             // V1.2.7 — persistance de la pré-analyse structurelle (accueil).
             get_latest_prescan,
-            get_prescan_for_session,
+            get_session_structure,
+            save_text_report,
+            open_report,
             // V1.2.8 — enregistrement des rapports PDF dans Téléchargements.
             save_pdf_report
         ])
@@ -1441,6 +1485,14 @@ mod tests {
 
     fn b64(payload: &[u8]) -> String {
         base64::engine::general_purpose::STANDARD.encode(payload)
+    }
+
+    #[test]
+    fn seuls_les_formats_de_rapport_sont_acceptes() {
+        let ok = |p: &str| has_extension(std::path::Path::new(p), &["pdf", "csv"]);
+        assert!(ok("a.PDF") && ok("b.csv"));
+        assert!(!ok("a.exe") && !ok("a.pdf.lnk") && !ok("pdf"));
+        assert!(save_text_report("x.bat".into(), String::new()).is_err());
     }
 
     #[test]

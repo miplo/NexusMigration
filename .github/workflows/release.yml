@@ -62,17 +62,15 @@ jobs:
           tagName: v__VERSION__
           releaseName: "NexusMigration v__VERSION__"
           releaseBody: |
-            **Depuis la v2.0.0, la mise à jour automatique sera refusée (clé de signature renouvelée) : téléchargez l'installateur `.exe` ci-dessous et lancez-le une fois par-dessus la version installée, sans désinstaller.** Les mises à jour suivantes seront de nouveau automatiques.
+            Interface entièrement repensée.
 
-            Résultats corrigés et données protégées.
+            - Changez d'analyse depuis n'importe quelle page, sans repasser par l'historique.
+            - La structure des dossiers correspond enfin à l'analyse choisie.
+            - Les messages se ferment, et disparaissent d'eux-mêmes sauf en cas d'erreur.
+            - Nouvelle icône ; choix des dossiers et des exports par les fenêtres de Windows.
+            - Recherche et filtres dans les listes ; export PDF plus rapide et mieux paginé.
 
-            - Détection des données sensibles revue : noms avec « _ » ou « - », textes ANSI, contrôle des clés NIR et IBAN.
-            - Les dossiers ne sont plus comptés comme des fichiers ; seuls les doublons vérifiés sont signalés.
-            - Les données de santé ne sont plus jamais orientées vers la comptabilité.
-            - Extension des noms accentués préservée ; règles SharePoint corrigées.
-            - Base locale chiffrée.
-
-            **Relancez vos analyses : les résultats antérieurs étaient inexacts.**
+            **Depuis la v2.0.0, lancez l'installateur `.exe` ci-dessous une fois par-dessus la version installée, sans désinstaller.** Depuis la v2.1.1, la mise à jour est automatique.
           releaseDraft: false
           prerelease: false
           includeUpdaterJson: true

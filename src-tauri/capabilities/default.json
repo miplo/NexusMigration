@@ -6,9 +6,10 @@
   "permissions": [
     "core:default",
     "opener:default",
-    "opener:allow-open-path",
     "opener:allow-reveal-item-in-dir",
     "updater:default",
-    "process:allow-restart"
+    "process:allow-restart",
+    "dialog:allow-open",
+    "dialog:allow-save"
   ]
 }

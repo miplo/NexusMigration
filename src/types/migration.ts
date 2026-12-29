@@ -364,3 +364,22 @@ export interface PrescanResults {
   total_dirs: number;
 }
 
+/** Dernière pré-analyse rapide (Rust `LatestPrescan`). */
+export interface LatestPrescan {
+  root_path: string;
+  generated_at: string;
+  results: PrescanResults;
+}
+
+/** Payload de l'événement `scan-progress` (Rust `ScanProgressPayload`). */
+export interface ScanProgressPayload {
+  session_id: number;
+  current_path: string;
+  files_scanned: number;
+  dirs_scanned: number;
+  total_size_bytes: number;
+  errors: number;
+  issues_found: number;
+  sensitive_files_found: number;
+  finished: boolean;
+}

@@ -1,0 +1,87 @@
+import { useTranslation } from "react-i18next";
+import Icon from "../components/Icon";
+import { Button, Empty, Figures, Panel, StatusBadge } from "../components/ui";
+import VolumeShare from "../components/VolumeShare";
+import type { View, ViewProps } from "../lib/analysis";
+import { formatBytes, formatDate, formatNumber } from "../lib/format";
+
+interface Step {
+  view: View;
+  result?: string;
+  state: "loading" | "todo" | "clear" | "review";
+  run?: () => void;
+}
+
+export default function Overview({ session, data, busy, onOpen, onDiagnose, onProject }: ViewProps & { onOpen: (view: View) => void; onDiagnose: () => void; onProject: () => void }) {
+  const { t } = useTranslation();
+  const { structure, issues, sensitive, org, projection } = data;
+  const folders = structure ? structure.deep_trees.length + structure.fourre_tout_folders.length : 0;
+  const steps: Step[] = [
+    {
+      view: "structure",
+      state: !structure ? "loading" : folders > 0 ? "review" : "clear",
+      result: structure && (folders > 0 ? t("overview.structure", { count: folders, folders: formatNumber(folders) }) : t("overview.structureClear")),
+    },
+    {
+      view: "names",
+      state: !issues ? "loading" : issues.length > 0 ? "review" : "clear",
+      result: issues && (issues.length > 0 ? t("overview.names", { count: issues.length, issues: formatNumber(issues.length) }) : t("overview.namesClear")),
+    },
+    {
+      view: "sensitive",
+      state: !sensitive ? "loading" : sensitive.length > 0 ? "review" : "clear",
+      result: sensitive && (sensitive.length > 0 ? t("overview.sensitive", { count: sensitive.length, files: formatNumber(sensitive.length) }) : t("overview.sensitiveClear")),
+    },
+    {
+      view: "diagnostic",
+      state: org === undefined ? "loading" : org === null ? "todo" : org.recommendations.length > 0 ? "review" : "clear",
+      result: org === null ? t("overview.diagnosticTodo") : org && (org.recommendations.length > 0 ? t("overview.diagnostic", { count: org.recommendations.length }) : t("overview.diagnosticClear")),
+      run: onDiagnose,
+    },
+    {
+      view: "target",
+      state: projection === undefined ? "loading" : projection === null ? "todo" : projection.unclassified_count > 0 ? "review" : "clear",
+      result: projection === null ? t("overview.targetTodo") : projection && (projection.unclassified_count > 0 ? t("overview.target", { count: projection.unclassified_count, files: formatNumber(projection.unclassified_count) }) : t("overview.targetClear", { count: projection.sites.length })),
+      run: onProject,
+    },
+  ];
+
+  return (
+    <div className="space-y-5">
+      <Panel>
+        <Figures items={[
+          { label: t("fields.files"), value: formatNumber(session.scanned_files) },
+          { label: t("fields.folders"), value: structure ? formatNumber(Math.max(0, structure.total_dirs - 1)) : "…" },
+          { label: t("fields.volume"), value: formatBytes(session.scanned_size_bytes) },
+          { label: t("fields.date"), value: formatDate(session.created_at) },
+          { label: t("fields.status"), value: <StatusBadge status={session.status} /> },
+        ]} />
+      </Panel>
+
+      <Panel title={t("overview.volumeTitle")} help={t("help.rot")}>
+        {org ? <VolumeShare org={org} /> : org === null ? (
+          <Empty title={t("overview.volumeEmptyTitle")} body={t("overview.volumeEmptyBody")} action={<Button variant="primary" onClick={onDiagnose} disabled={busy}>{t("diagnostic.run")}</Button>} />
+        ) : null}
+      </Panel>
+
+      <Panel title={t("overview.stepsTitle")}>
+        <ol className="divide-y divide-line">
+          {steps.map((step) => (
+            <li key={step.view} className="flex items-center gap-4 py-3 first:pt-0 last:pb-0">
+              <span className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full ${step.state === "clear" ? "bg-emerald-100 text-emerald-800" : step.state === "review" ? "bg-manila/40 text-ink" : "border-2 border-dashed border-line"}`}>
+                {step.state === "clear" ? <Icon name="check" /> : step.state === "review" ? <Icon name="alert" /> : null}
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block font-semibold">{t(`nav.${step.view}`)}</span>
+                <span className="block text-muted">{step.result ?? t("common.loading")}</span>
+              </span>
+              {step.state === "todo" && step.run
+                ? <Button onClick={step.run} disabled={busy}>{t("overview.run")}</Button>
+                : <Button variant="ghost" onClick={() => onOpen(step.view)}>{t("overview.see")}</Button>}
+            </li>
+          ))}
+        </ol>
+      </Panel>
+    </div>
+  );
+}
