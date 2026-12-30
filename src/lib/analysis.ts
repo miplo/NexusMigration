@@ -1,4 +1,4 @@
-import type { AuditIssue, DecisionProgress, OrgDiagnosticReport, PrescanResults, ProjectionAction, ProjectionSummary, ScannedFile, Session } from "../types/migration";
+import type { AuditIssue, ContentCount, DecisionProgress, OrgDiagnosticReport, PrescanResults, ProjectionAction, ProjectionSummary, ScannedFile, Session } from "../types/migration";
 
 export type View = "new" | "list" | "overview" | "structure" | "names" | "sensitive" | "diagnostic" | "target";
 /** Pages qui portent sur l'analyse sélectionnée. */
@@ -16,6 +16,7 @@ export interface AnalysisData {
   org?: OrgDiagnosticReport | null;
   projection?: ProjectionSummary | null;
   progress?: DecisionProgress[];
+  content?: ContentCount[];
 }
 
 export type TaskKind = "scan" | "prescan" | "org" | "projection";

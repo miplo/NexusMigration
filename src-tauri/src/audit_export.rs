@@ -43,13 +43,14 @@ pub fn decision_fields(decision: Option<&db::FileDecision>) -> [String; 5] {
 }
 
 pub fn build_sensitive_csv(rows: &[db::SensitiveRow]) -> String {
-    let mut out = String::from("\u{FEFF}chemin;sensibilite;repere_par;taille_octets;modifie_le;decision;destination_retenue;responsable;commentaire;decide_le\r\n");
+    let mut out = String::from("\u{FEFF}chemin;sensibilite;repere_par;contenu;taille_octets;modifie_le;decision;destination_retenue;responsable;commentaire;decide_le\r\n");
     for row in rows {
         let d = decision_fields(row.decision.as_ref());
         out.push_str(&csv_line(&[
             &row.relative_path,
             sensitivity_label(&row.level),
             &crate::dlp_scanner::reason_labels(row.reasons.as_deref().unwrap_or_default()),
+            crate::doc_text::describe(row.content_status.as_deref().unwrap_or_default()),
             &row.size_bytes.to_string(),
             row.modified_at.get(..10).unwrap_or_default(),
             &d[0],
@@ -110,10 +111,10 @@ mod tests {
     #[test]
     fn csv_des_fichiers_sensibles() {
         let decision = db::FileDecision { choice: "keep".into(), target: String::new(), owner: "DRH".into(), comment: "Voir; archives".into(), decided_at: "2026-12-30T10:00:00Z".into(), outdated: true };
-        let row = db::SensitiveRow { relative_path: "RH/a.pdf".into(), level: "restricted".into(), reasons: Some("nir;sante:MDPH".into()), size_bytes: 12, modified_at: "2026-01-02T00:00:00Z".into(), decision: Some(decision) };
+        let row = db::SensitiveRow { relative_path: "RH/a.pdf".into(), level: "restricted".into(), reasons: Some("nir;sante:MDPH".into()), size_bytes: 12, modified_at: "2026-01-02T00:00:00Z".into(), content_status: Some("partial".into()), decision: Some(decision) };
         assert_eq!(
             build_sensitive_csv(&[row]).lines().nth(1).unwrap(),
-            "RH/a.pdf;Restreint;Numéro de sécurité sociale, Santé ou social : MDPH;12;2026-01-02;Laisser hors de SharePoint (à revoir : fichier modifié depuis);;DRH;\"Voir; archives\";2026-12-30"
+            "RH/a.pdf;Restreint;Numéro de sécurité sociale, Santé ou social : MDPH;Lu en partie;12;2026-01-02;Laisser hors de SharePoint (à revoir : fichier modifié depuis);;DRH;\"Voir; archives\";2026-12-30"
         );
     }
 

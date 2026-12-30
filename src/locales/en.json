@@ -77,7 +77,9 @@
     "quickResult": "Latest quick look",
     "quickOf_one": "{{path}}, on {{date}}: {{dirs}} folder.",
     "quickOf_other": "{{path}}, on {{date}}: {{dirs}} folders.",
-    "fullFromQuick": "Run the full analysis of this folder"
+    "fullFromQuick": "Run the full analysis of this folder",
+    "readContents": "Read the content of PDF, Word and Excel files.",
+    "readContentsHelp": "Finds sensitive data the name does not reveal. The analysis takes longer, especially over the network."
   },
   "task": {
     "scan": "Analysis in progress",
@@ -175,7 +177,7 @@
     "reasons": "Spotted by",
     "emptyTitle": "No sensitive file spotted",
     "emptyBody": "No health, social care, banking, identity or HR pattern was found in this analysis.",
-    "limits": "Detection runs on this computer and only categories are stored, never values. Content is read only for small text files (.txt, .csv, .md, .xml, .json, .log). PDF, Word and Excel files are judged on their name and folder: a file missing from this list is therefore not necessarily safe."
+    "limits": "Detection runs on this computer and only categories are stored, never values. It relies on words and numbers: review its results, and do not take a file missing from this list as necessarily safe."
   },
   "level": {
     "internal": "Nothing spotted",
@@ -421,7 +423,8 @@
     "secret": "Credentials",
     "identite": "Identity document",
     "banque": "Banking",
-    "rh": "Human resources"
+    "rh": "Human resources",
+    "nir_paie": "Social security number on a payslip"
   },
   "obsolete": {
     "label": "A file is old after",
@@ -467,5 +470,29 @@
     "type_program": "Keep it out of SharePoint, in a space managed by IT.",
     "type_disk_image": "Keep it on storage: it cannot be opened from SharePoint.",
     "type_linked": "It may depend on nearby images or drawings. Check the links after the migration."
+  },
+  "content": {
+    "title": "Document contents",
+    "help": "PDF, Word, Excel and similar files are read on this computer. Only the categories found are stored, never the text.",
+    "listTitle": "Documents not read, or read in part",
+    "rescan": "Run again and read contents",
+    "never_one": "The content of {{files}} document was not read: it is judged on its name and folder. The analysis predates v2.8, or reading was turned off.",
+    "never_other": "The content of {{files}} documents was not read: they are judged on their name and folder. The analysis predates v2.8, or reading was turned off.",
+    "summary_one": "Content read for {{files}} document out of {{total}}.",
+    "summary_other": "Content read for {{files}} documents out of {{total}}.",
+    "no_text": "Scanned, without text",
+    "no_textHelp": "These are images of pages: the application cannot read them. Check them by eye.",
+    "protected": "Password protected",
+    "protectedHelp": "A password often means sensitive content. Ask their owner.",
+    "error": "Unreadable",
+    "errorHelp": "Damaged, inaccessible or unrecognised file.",
+    "partial": "Read in part",
+    "partialHelp": "Very long or partly unreadable documents: only part was examined.",
+    "too_large": "Too large",
+    "too_largeHelp": "Over 50 MB: judged on their name and folder.",
+    "offline": "Kept offline",
+    "offlineHelp": "Reading them would download them, so the application does not.",
+    "not_read": "Not read",
+    "not_readHelp": "Reading turned off, or analysis stopped before these files."
   }
 }

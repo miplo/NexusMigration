@@ -8,6 +8,8 @@ import type { LatestPrescan } from "../types/migration";
 interface Props {
   path: string;
   onPathChange: (path: string) => void;
+  readContents: boolean;
+  onReadContents: (on: boolean) => void;
   onBrowse: () => void;
   onScan: (path: string) => void;
   onPrescan: () => void;
@@ -15,7 +17,7 @@ interface Props {
   prescan: LatestPrescan | null;
 }
 
-export default function NewAnalysis({ path, onPathChange, onBrowse, onScan, onPrescan, task, prescan }: Props) {
+export default function NewAnalysis({ path, onPathChange, readContents, onReadContents, onBrowse, onScan, onPrescan, task, prescan }: Props) {
   const { t } = useTranslation();
   const busy = task !== null;
   const ready = path.trim() !== "" && !busy;
@@ -32,6 +34,10 @@ export default function NewAnalysis({ path, onPathChange, onBrowse, onScan, onPr
           <div className="mt-5 grid gap-5 md:grid-cols-2">
             <div className="flex flex-col items-start gap-3 rounded-md bg-surface p-4">
               <p><span className="font-semibold">{t("new.fullTitle")}</span> <span className="text-muted">{t("new.fullBody")}</span></p>
+              <label className="flex items-start gap-2.5">
+                <input type="checkbox" checked={readContents} disabled={busy} onChange={(e) => onReadContents(e.currentTarget.checked)} className="mt-1" />
+                <span>{t("new.readContents")} <span className="text-muted">{t("new.readContentsHelp")}</span></span>
+              </label>
               <Button type="submit" variant="primary" disabled={!ready} className="mt-auto">{t("new.full")}</Button>
             </div>
             <div className="flex flex-col items-start gap-3 rounded-md bg-surface p-4">

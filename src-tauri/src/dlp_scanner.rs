@@ -1,10 +1,10 @@
 //! Classificateur DLP/RGPD 100 % local : chemin + échantillon texte léger.
 //! Aucun réseau, aucune valeur sensible brute (catégories seulement).
 //!
-//! Le contenu n'est lu que pour les fichiers texte légers : un PDF, un document
-//! Word ou un classeur Excel est classé d'après son seul chemin.
+//! Le contenu des fichiers texte légers est lu ici ; celui des PDF, Word et
+//! Excel l'est par `content_reader`, puis jugé par les mêmes règles.
 use crate::db::SensitivityLevel;
-use crate::text_match::{contains_term, decode_text, words, Tolerance};
+use crate::text_match::{contains_term, count_term, decode_text, words, Tolerance};
 use regex::Regex;
 use std::fs::File;
 use std::io::Read;
@@ -138,39 +138,45 @@ fn nir_key_is_valid(body: &str, key: &str) -> bool {
 
 /// Un NIR est retenu si sa clé est juste ou si le texte parle de sécurité
 /// sociale. Un simple nombre à 13 chiffres (horodatage, code-barres) ne suffit pas.
+/// Dans une longue liste de nombres, une clé sur 97 est juste par hasard : sans
+/// contexte, une bonne part doit l'être.
 fn contains_nir(text: &str, text_words: &[String]) -> bool {
-    let context = || NIR_CONTEXT.iter().any(|w| contains_term(text_words, w, Tolerance::Plural));
-    nir_re().captures_iter(text).any(|c| {
+    let (mut candidates, mut valid) = (0usize, 0usize);
+    for c in nir_re().captures_iter(text) {
+        candidates += 1;
         let body: String = (1..=6).map(|i| &c[i]).collect();
-        c.get(7).is_some_and(|key| nir_key_is_valid(&body, key.as_str())) || context()
-    })
+        valid += usize::from(c.get(7).is_some_and(|key| nir_key_is_valid(&body, key.as_str())));
+    }
+    candidates > 0
+        && (valid * 5 >= candidates && valid > 0 || NIR_CONTEXT.iter().any(|w| contains_term(text_words, w, Tolerance::Plural)))
 }
 
-/// IBAN de longueur conforme à son pays et de clé juste (ISO 7064, mod 97).
-fn contains_iban(text: &str) -> bool {
-    iban_re().find_iter(text).any(|m| {
-        let Some(&(_, expected)) = IBAN_LENGTHS.iter().find(|(country, _)| m.as_str().starts_with(country)) else {
-            return false;
-        };
-        let mut compact = String::with_capacity(expected);
-        let mut previous_is_space = false;
-        for c in text[m.start()..].chars() {
-            if compact.len() == expected {
-                // L'IBAN doit s'arrêter là : sinon c'est un autre identifiant.
-                if c.is_ascii_alphanumeric() { return false; }
-                break;
+/// IBAN distincts, de longueur conforme à leur pays et de clé juste (ISO 7064, mod 97).
+fn ibans(text: &str) -> std::collections::HashSet<String> {
+    iban_re()
+        .find_iter(text)
+        .filter_map(|m| {
+            let &(_, expected) = IBAN_LENGTHS.iter().find(|(country, _)| m.as_str().starts_with(country))?;
+            let mut compact = String::with_capacity(expected);
+            let mut previous_is_space = false;
+            for c in text[m.start()..].chars() {
+                if compact.len() == expected {
+                    // L'IBAN doit s'arrêter là : sinon c'est un autre identifiant.
+                    if c.is_ascii_alphanumeric() { return None; }
+                    break;
+                }
+                if c.is_ascii_uppercase() || c.is_ascii_digit() {
+                    compact.push(c);
+                    previous_is_space = false;
+                } else if matches!(c, ' ' | '\u{a0}') && !previous_is_space {
+                    previous_is_space = true;
+                } else {
+                    return None;
+                }
             }
-            if c.is_ascii_uppercase() || c.is_ascii_digit() {
-                compact.push(c);
-                previous_is_space = false;
-            } else if matches!(c, ' ' | '\u{a0}') && !previous_is_space {
-                previous_is_space = true;
-            } else {
-                return false;
-            }
-        }
-        compact.len() == expected && iban_key_is_valid(&compact)
-    })
+            (compact.len() == expected && iban_key_is_valid(&compact)).then_some(compact)
+        })
+        .collect()
 }
 fn iban_key_is_valid(iban: &str) -> bool {
     let remainder = iban[4..].chars().chain(iban[..4].chars()).fold(0u32, |acc, c| {
@@ -206,6 +212,7 @@ pub fn reason_label(reason: &str) -> String {
     let (code, term) = reason.split_once(':').unwrap_or((reason, ""));
     let label = match code {
         "nir" => "Numéro de sécurité sociale",
+        "nir_paie" => "Numéro de sécurité sociale sur un bulletin de paie",
         "iban" => "IBAN",
         "coordonnees_bancaires" => "Coordonnées bancaires",
         "bic_swift" => "BIC",
@@ -224,26 +231,91 @@ pub fn reason_labels(reasons: &str) -> String {
     reasons.split(';').filter(|r| !r.is_empty()).map(reason_label).collect::<Vec<_>>().join(", ")
 }
 
+/// Au-delà, un texte est un long document : un mot isolé n'y prouve rien.
+const SHORT_TEXT: usize = 4_000;
+/// Le début d'un document en dit la nature.
+const HEADING: usize = 1_500;
+const REPEATED: usize = 3;
+/// Documents de portée générale : ils parlent de santé ou de paie sans viser personne.
+const GENERAL_DOCUMENTS: &[&str] = &[
+    "délibération", "règlement", "procédure", "guide", "notice", "plaquette", "formation", "sensibilisation", "modèle",
+    "convention collective", "document unique", "DUERP", "budget", "rapport d'activité", "cahier des charges", "CCTP", "CCAP", "procès-verbal",
+];
+/// Papiers d'entreprise : l'IBAN y est celui d'un fournisseur.
+const COMPANY_PAPERS: &[&str] = &["facture", "devis", "SIRET", "TVA", "RCS", "bon de commande"];
+const PAYSLIP_TITLES: &[&str] = &["bulletin de paie", "bulletin de paye", "bulletin de salaire", "fiche de paie"];
+const PAYSLIP_LINES: &[&str] = &["net à payer", "salaire brut", "net imposable", "net social", "cotisations", "total brut"];
+
+/// Contenu d'un fichier, préparé pour la recherche.
+struct Content<'a> {
+    text: &'a str,
+    words: Vec<String>,
+    heading: Vec<String>,
+    /// Lettres du début, sans espaces : certains PDF séparent « CER TIFICAT ».
+    heading_letters: String,
+    long: bool,
+}
+
+impl<'a> Content<'a> {
+    fn new(text: &'a str) -> Self {
+        let end = text.char_indices().nth(HEADING).map_or(text.len(), |(i, _)| i);
+        let heading = words(&text[..end]);
+        let heading_letters = heading.concat();
+        Self { text, words: words(text), heading, heading_letters, long: text.chars().nth(SHORT_TEXT).is_some() }
+    }
+
+    fn mentions(&self, term: &str) -> bool {
+        contains_term(&self.words, term, Tolerance::Plural)
+    }
+
+    /// Vrai si l'expression caractérise le document, et n'y passe pas seulement.
+    fn is_about(&self, term: &str) -> bool {
+        if !self.long && self.mentions(term) || contains_term(&self.heading, term, Tolerance::Plural) {
+            return true;
+        }
+        let letters = words(term).concat();
+        letters.chars().count() >= 10 && self.heading_letters.contains(&letters)
+            || self.long && count_term(&self.words, term, Tolerance::Plural) >= REPEATED
+    }
+
+    /// Bulletin de paie : on y trouve normalement un numéro de sécurité sociale,
+    /// et des lignes « accidents du travail » qui ne disent rien de la personne.
+    fn is_payslip(&self) -> bool {
+        PAYSLIP_TITLES.iter().any(|t| self.is_about(t)) && PAYSLIP_LINES.iter().filter(|t| self.mentions(t)).count() >= 2
+    }
+}
+
 pub fn classify_text(relative_path: &str, content: Option<&str>) -> SensitivityAssessment {
     let mut level = SensitivityLevel::Internal;
     let mut reasons = Vec::new();
     let path_words = words(relative_path);
-    let content = content.unwrap_or("");
-    let content_words = words(content);
+    let content = Content::new(content.unwrap_or(""));
     let in_path = |term: &str| contains_term(&path_words, term, Tolerance::Plural);
-    let in_content = |term: &str| contains_term(&content_words, term, Tolerance::Plural);
-    if contains_nir(relative_path, &path_words) || contains_nir(content, &content_words) {
+
+    let payslip = content.is_payslip();
+    let path_nir = contains_nir(relative_path, &path_words);
+    let content_nir = contains_nir(content.text, &content.words);
+    if path_nir || content_nir && !payslip {
         push(&mut level, &mut reasons, Restricted, "nir");
+    } else if content_nir {
+        push(&mut level, &mut reasons, Confidential, "nir_paie");
     }
-    if contains_iban(relative_path) || contains_iban(content) {
+
+    let found = ibans(content.text);
+    let supplier = found.len() < 3 && COMPANY_PAPERS.iter().any(|w| in_path(w) || content.mentions(w));
+    if !ibans(relative_path).is_empty() || !found.is_empty() && !supplier {
         push(&mut level, &mut reasons, Confidential, "iban");
-        if BANKING_WORDS.iter().any(|w| in_path(w) || in_content(w)) {
+        if BANKING_WORDS.iter().any(|w| in_path(w) || content.mentions(w)) {
             push(&mut level, &mut reasons, Confidential, "coordonnees_bancaires");
         }
     }
+
+    // Un numéro de sécurité sociale montre qu'une personne est visée.
+    let general = !content_nir && GENERAL_DOCUMENTS.iter().any(|t| in_path(t) || contains_term(&content.heading, t, Tolerance::Plural));
     for family in FAMILIES {
-        let mut found = family.terms.iter().filter(|t| in_path(t) || (family.scope == Anywhere && in_content(t))).peekable();
-        if found.peek().is_none() || is_excluded(family, &path_words, &content_words) {
+        let read = family.scope == Anywhere && !general && !(payslip && family.code == "sante");
+        let mut found = family.terms.iter().filter(|t| in_path(t) || read && content.is_about(t)).peekable();
+        if found.peek().is_none() || is_excluded(family, &path_words, &content) {
             continue;
         }
         for term in found {
@@ -253,20 +325,20 @@ pub fn classify_text(relative_path: &str, content: Option<&str>) -> SensitivityA
     SensitivityAssessment { level, reasons }
 }
 
-fn is_excluded(family: &Family, path_words: &[String], content_words: &[String]) -> bool {
+fn is_excluded(family: &Family, path_words: &[String], content: &Content) -> bool {
     let present = |haystack: &[String], terms: &[&str]| terms.iter().any(|t| contains_term(haystack, t, Tolerance::Plural));
     if family.code == "rh" && present(path_words, HR_CONTEXT) {
         return false;
     }
-    present(path_words, family.except) || (!family.except.is_empty() && family.scope == Anywhere && present(content_words, PUBLIC_CONTRACT_CONTENT))
+    present(path_words, family.except) || (!family.except.is_empty() && family.scope == Anywhere && present(&content.words, PUBLIC_CONTRACT_CONTENT))
 }
 
 /// Réévalue un fichier d'une analyse existante, sans relire le disque : son chemin
-/// est repris avec les règles actuelles. Ce qu'un contenu avait révélé est gardé,
-/// sauf les expressions que les règles actuelles écartent.
-pub fn reassess(relative_path: &str, previous: Option<&str>) -> SensitivityAssessment {
+/// est repris avec les règles actuelles. Ce qu'un contenu avait révélé est gardé
+/// (`content_read` pour un document), sauf ce que les règles actuelles écartent.
+pub fn reassess(relative_path: &str, previous: Option<&str>, content_read: bool) -> SensitivityAssessment {
     let mut result = classify_text(relative_path, None);
-    if !is_light_text(relative_path, 0) {
+    if !content_read && !is_light_text(relative_path, 0) {
         return result;
     }
     let path_words = words(relative_path);
@@ -280,7 +352,7 @@ pub fn reassess(relative_path: &str, previous: Option<&str>) -> SensitivityAsses
                     f.terms.iter().find(|t| words(t) == words(term)).map(|t| (f, t))
                 });
                 match known {
-                    Some((family, _)) if is_excluded(family, &path_words, &[]) => continue,
+                    Some((family, _)) if is_excluded(family, &path_words, &Content::new("")) => continue,
                     Some((_, spelling)) => format!("{code}:{spelling}"),
                     None => reason.to_string(),
                 }
@@ -358,19 +430,50 @@ mod tests {
     }
     #[test] fn analyse_existante_reevaluee() {
         // Chemin seul pour un PDF ; pour un texte, ce que le contenu avait révélé reste.
-        assert_eq!(reassess("Social/Certificat MDPH.pdf", None).reasons, ["sante:MDPH"]);
-        assert_eq!(reassess("Marchés/Avenant 1.pdf", Some("rh:avenant")).level, SensitivityLevel::Internal);
-        let kept = reassess("notes.txt", Some("nir;sante:arret maladie;bic_swift"));
+        assert_eq!(reassess("Social/Certificat MDPH.pdf", None, false).reasons, ["sante:MDPH"]);
+        assert_eq!(reassess("Marchés/Avenant 1.pdf", Some("rh:avenant"), false).level, SensitivityLevel::Internal);
+        let kept = reassess("notes.txt", Some("nir;sante:arret maladie;bic_swift"), false);
         assert_eq!((kept.level, kept.reasons), (SensitivityLevel::Restricted, vec!["nir".to_string(), "sante:arrêt maladie".to_string()]));
-        assert_eq!(reassess("Marchés/note.txt", Some("rh:avenant")).level, SensitivityLevel::Internal);
+        assert_eq!(reassess("scan001.pdf", Some("nir"), true).level, SensitivityLevel::Restricted);
+        assert_eq!(reassess("scan001.pdf", Some("nir_paie"), true).level, SensitivityLevel::Confidential);
+        assert_eq!(reassess("Marchés/note.txt", Some("rh:avenant"), false).level, SensitivityLevel::Internal);
+    }
+    #[test] fn longs_documents() {
+        let filler = "Le conseil examine les travaux de la salle des fêtes et la voirie communale. ".repeat(80);
+        let l = |path: &str, text: String| classify_text(path, Some(&text));
+        // Une mention isolée ne suffit pas ; le début du document, ou la répétition, oui.
+        assert_eq!(l("cr.docx", format!("{filler} un arrêt de travail {filler}")).level, SensitivityLevel::Internal);
+        assert_eq!(l("scan001.pdf", format!("CERTIFICAT MÉDICAL {filler}")).level, SensitivityLevel::Restricted);
+        assert_eq!(l("scan001.pdf", "CER TIFICA T MÉDICAL Je soussigné".into()).reasons, ["sante:certificat médical"]);
+        assert_eq!(l("suivi.docx", format!("{filler} casier judiciaire {filler} casier judiciaire {filler} casier judiciaire")).level, SensitivityLevel::Restricted);
+        // Un document général parle de santé sans viser personne ; un numéro de sécurité sociale change la donne.
+        assert_eq!(l("a.pdf", "Règlement intérieur. En cas d'arrêt maladie, prévenir le service.".into()).level, SensitivityLevel::Internal);
+        assert_eq!(l("a.pdf", "Procédure. Arrêt maladie de M. Durand, n° 2 55 08 14 168 025 38".into()).level, SensitivityLevel::Restricted);
+    }
+    #[test] fn factures_et_bulletins_de_paie() {
+        let iban = "FR76 3000 6000 0112 3456 7890 189";
+        assert_eq!(classify_text("2024/F-12.pdf", Some(&format!("FACTURE n° 12 SIRET 123 IBAN {iban}"))).level, SensitivityLevel::Internal);
+        assert_eq!(classify_text("2024/doc.pdf", Some(&format!("Merci de virer sur mon compte {iban}"))).level, SensitivityLevel::Confidential);
+        let payslip = "BULLETIN DE PAIE N° SS 2 55 08 14 168 025 38 Salaire brut 2000 Cotisations Accidents du travail 12 Net à payer 1500";
+        let a = classify_text("doc1.pdf", Some(payslip));
+        assert_eq!(a.level, SensitivityLevel::Confidential, "{:?}", a.reasons);
+        assert!(a.reasons.contains(&"nir_paie".to_string()) && !a.reasons.iter().any(|r| r.starts_with("sante")));
+        // Une demande d'aide qui cite des bulletins de paie reste restreinte.
+        assert_eq!(classify_text("d.pdf", Some("Demande d'aide sociale. Joindre trois bulletins de paie. N° SS 2 55 08 14 168 025 38")).level, SensitivityLevel::Restricted);
+    }
+    #[test] fn nombres_en_serie_sans_nir() {
+        // Références à 15 chiffres : quelques clés sont justes par hasard.
+        let list: String = (0..2000u64).map(|i| format!("{}\n", 255_081_416_800_000 + i * 7)).collect();
+        assert_eq!(lvl("export.xlsx", Some(&list)), SensitivityLevel::Internal);
+        assert_eq!(lvl("export.xlsx", Some(&format!("N° sécurité sociale\n{list}"))), SensitivityLevel::Restricted);
     }
     #[test] fn motifs_en_toutes_lettres() {
         assert_eq!(reason_labels("nir;rh:avenant"), "Numéro de sécurité sociale, Ressources humaines : avenant");
         for f in FAMILIES { for t in f.terms { assert!(!t.contains([';', ':'])); assert_eq!(reason_level(&format!("{}:{t}", f.code)), f.level, "{t}"); } }
     }
     #[test] fn iban_controle() {
-        for c in ["FR76 3000 6000 0112 3456 7890 189 SARL", "DE89370400440532013000;x"] { assert!(contains_iban(c), "{c}"); }
-        for c in ["FR7630006000011234567890188", "FR76300060000112345678901891", "AB12 CDEF"] { assert!(!contains_iban(c), "{c}"); }
+        for c in ["FR76 3000 6000 0112 3456 7890 189 SARL", "DE89370400440532013000;x"] { assert!(!ibans(c).is_empty(), "{c}"); }
+        for c in ["FR7630006000011234567890188", "FR76300060000112345678901891", "AB12 CDEF"] { assert!(ibans(c).is_empty(), "{c}"); }
     }
     #[test] fn contenu_ansi_lu() {
         let dir = tempfile::tempdir().unwrap(); let p = dir.path().join("note.txt");

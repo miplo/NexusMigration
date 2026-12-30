@@ -1,4 +1,4 @@
-# NexusMigration — v2.7.0
+# NexusMigration — v2.8.0
 
 **NexusMigration** (by SYNÍR Studio) is a Windows desktop application
 (Tauri v2 · Rust · React 19 · TypeScript) dedicated to **auditing SMB file
@@ -20,8 +20,9 @@ leaves sensitive or doubtful cases without a suggested destination.
   (`.txt/.csv/.md/.xml/.json/.log` ≤ 512 KB). Levels
   `public/internal/confidential/restricted` (highest priority wins).
   Whole-word matching, whatever the accents and separators (`arret_maladie`,
-  `Arrêt-maladie`); UTF-8, UTF-16 and ANSI texts. **PDF, Word and Excel contents
-  are not read**: those files are assessed from their name and folder only.
+  `Arrêt-maladie`); UTF-8, UTF-16 and ANSI texts. PDF, Word, Excel,
+  RTF, PowerPoint and OpenDocument contents are read by separate processes; scanned
+  PDFs (images) are reported but not read.
   *Restricted*: French NIR (social security number, valid key or explicit context) and health/social keywords (sick leave, RQTH…).
   *Confidential*: IBAN (country length and key checked), BIC/banking, HR/payroll (payslip,
   salary, employment contract…). In the database: `sensitivity_level` +
@@ -168,6 +169,25 @@ reports are **not** encrypted. The database holds tables `sessions`, `scanned_fi
 ## Release notes
 
 French version, shown in the French interface: [NOTES-DE-VERSION.md](NOTES-DE-VERSION.md).
+
+### v2.8.0 — PDF, Word and Excel contents
+
+- **Contents are read:** PDF, Word (including `.doc`), Excel (including `.xls`), RTF,
+  PowerPoint and OpenDocument files are searched for sensitive data.
+- Reading happens on the computer. Text is neither stored nor sent: only the
+  categories found are kept.
+- "Sensitive data" lists what could not be read: scanned PDFs, password-protected,
+  damaged or over 50 MB files.
+- **Limit:** a scanned PDF is an image. It is reported, but not read (no OCR).
+- In a long document, a single word no longer raises an alert. Rules, deliberations
+  and guides are flagged only if they hold a personal number. The IBAN of an invoice
+  is not flagged.
+- A payslip is confidential, and still suggested for the HR site.
+- A damaged or malicious file cannot block the application: files are read by separate
+  processes (the same executable), with limited time and memory.
+- The analysis takes longer. Reading contents can be turned off beforehand.
+- **To do:** run your analyses again to read contents. Existing results and decisions
+  are kept.
 
 ### v2.7.0 — Decisions, renamed duplicates and unsuitable files
 

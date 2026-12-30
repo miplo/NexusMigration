@@ -109,6 +109,15 @@ pub fn contains_term(haystack: &[String], term: &str, tolerance: Tolerance) -> b
         })
 }
 
+/// Nombre de fois où l'expression figure dans `haystack`.
+pub fn count_term(haystack: &[String], term: &str, tolerance: Tolerance) -> usize {
+    let term = words(term);
+    if term.is_empty() {
+        return 0;
+    }
+    haystack.windows(term.len()).filter(|w| w.iter().zip(&term).all(|(w, t)| word_matches(w, t, tolerance))).count()
+}
+
 /// Décode un échantillon de fichier texte : UTF-8, UTF-16 (avec BOM) ou, à
 /// défaut, Windows-1252 (« ANSI »), encodage courant des exports français.
 pub fn decode_text(bytes: &[u8]) -> String {

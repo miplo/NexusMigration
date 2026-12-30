@@ -2,6 +2,18 @@
 
 ## Notes de version
 
+### v2.8.0 — Lecture des PDF, Word et Excel
+
+- **Contenu lu :** PDF, Word (y compris `.doc`), Excel (y compris `.xls`), RTF, PowerPoint et OpenDocument sont lus pour y repérer des données sensibles. Un certificat médical nommé « doc1.pdf » n'échappe plus à l'analyse.
+- La lecture se fait sur votre poste. Le texte n'est ni enregistré ni envoyé : seules les catégories repérées sont gardées.
+- **« Données sensibles »** indique ce qui n'a pas pu être lu : PDF numérisés, fichiers protégés par mot de passe, abîmés ou de plus de 50 Mo.
+- **Limite :** un PDF numérisé est une image. L'application le signale, mais ne sait pas le lire.
+- Dans un long document, un mot isolé ne suffit plus à déclencher une alerte. Règlements, délibérations et guides ne sont signalés que s'ils contiennent un numéro personnel. L'IBAN d'une facture n'est pas signalé.
+- Un bulletin de paie est confidentiel, et reste proposé vers les ressources humaines.
+- Un fichier abîmé ou piégé ne peut pas bloquer l'application : la lecture se fait à part, avec un temps et une mémoire limités.
+- L'analyse dure plus longtemps. La lecture du contenu peut être désactivée avant de la lancer.
+- **À faire :** relancez vos analyses pour lire le contenu des documents. Les résultats existants et vos décisions sont conservés.
+
 ### v2.7.0 — Décisions, doublons renommés et fichiers inadaptés
 
 - **Suivi des décisions :** pour chaque fichier du plan, ou plusieurs à la fois, notez un choix, une destination, un responsable et un commentaire. L'application ne touche pas aux fichiers.

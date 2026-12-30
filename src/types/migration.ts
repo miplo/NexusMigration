@@ -386,3 +386,16 @@ export interface ScanProgressPayload {
   sensitive_files_found: number;
   finished: boolean;
 }
+
+/** Résultat de la lecture du contenu d'un document (Rust `doc_text::ContentStatus`). */
+export type ContentStatus = "read" | "partial" | "no_text" | "protected" | "too_large" | "offline" | "error" | "not_read";
+
+export interface ContentCount {
+  status: ContentStatus;
+  files: number;
+}
+
+export interface ContentGap {
+  relative_path: string;
+  status: ContentStatus;
+}

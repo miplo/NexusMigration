@@ -63,15 +63,15 @@ jobs:
           tagName: v__VERSION__
           releaseName: "NexusMigration v__VERSION__"
           releaseBody: |
-            Suivi des décisions, doublons renommés et fichiers inadaptés à SharePoint.
+            Le contenu des PDF, Word et Excel est lu pour y repérer les données sensibles.
 
-            - Notez pour chaque fichier un choix, une destination, un responsable et un commentaire. Rien n'est exécuté sur les fichiers.
-            - Les copies renommées sont reconnues par leur contenu.
-            - Bases Access, archives Outlook, raccourcis et programmes sont signalés et placés dans « À traiter à part ».
-            - Le seuil d'ancienneté se règle de 1 à 30 ans.
-            - La liste des données sensibles s'exporte en CSV.
+            - Formats lus : PDF, Word (y compris `.doc`), Excel (y compris `.xls`), RTF, PowerPoint et OpenDocument.
+            - La lecture se fait sur votre poste ; le texte n'est ni enregistré ni envoyé.
+            - Les PDF numérisés, protégés ou abîmés sont signalés : l'application ne sait pas lire une image.
+            - Moins de fausses alertes sur les règlements, délibérations et factures.
+            - La lecture peut être désactivée avant l'analyse, qui dure plus longtemps.
 
-            **Relancez le diagnostic et le plan de vos analyses : les anciens résultats sont retirés.**
+            **Relancez vos analyses pour lire le contenu des documents. Résultats et décisions existants sont conservés.**
 
             Depuis la v2.0.0, lancez l'installateur `.exe` ci-dessous par-dessus la version installée, sans désinstaller. Depuis la v2.1.1, la mise à jour est automatique.
           releaseDraft: false

@@ -77,7 +77,9 @@
     "quickResult": "Dernier aperçu rapide",
     "quickOf_one": "{{path}}, le {{date}} : {{dirs}} dossier.",
     "quickOf_other": "{{path}}, le {{date}} : {{dirs}} dossiers.",
-    "fullFromQuick": "Analyser ce dossier en entier"
+    "fullFromQuick": "Analyser ce dossier en entier",
+    "readContents": "Lire le contenu des PDF, Word et Excel.",
+    "readContentsHelp": "Repère les données sensibles que le nom ne laisse pas deviner. L'analyse dure plus longtemps, surtout par le réseau."
   },
   "task": {
     "scan": "Analyse en cours",
@@ -175,7 +177,7 @@
     "reasons": "Repéré par",
     "emptyTitle": "Aucun fichier sensible repéré",
     "emptyBody": "Aucun motif de donnée de santé, sociale, bancaire, d'identité ou RH n'a été trouvé dans cette analyse.",
-    "limits": "La détection se fait sur ce poste et seules les catégories sont enregistrées, jamais les valeurs. Le contenu n'est lu que pour les petits fichiers texte (.txt, .csv, .md, .xml, .json, .log). Les PDF, Word et Excel sont jugés sur leur nom et leur dossier : un fichier absent de cette liste n'est donc pas forcément sans risque."
+    "limits": "La détection se fait sur ce poste et seules les catégories sont enregistrées, jamais les valeurs. Elle repose sur des mots et des numéros : relisez ses résultats, et ne considérez pas un fichier absent de cette liste comme forcément sans risque."
   },
   "level": {
     "internal": "Rien de repéré",
@@ -421,7 +423,8 @@
     "secret": "Accès",
     "identite": "Pièce d'identité",
     "banque": "Banque",
-    "rh": "Ressources humaines"
+    "rh": "Ressources humaines",
+    "nir_paie": "Numéro de sécurité sociale sur un bulletin de paie"
   },
   "obsolete": {
     "label": "Un fichier est ancien après",
@@ -467,5 +470,29 @@
     "type_program": "Gardez-le hors de SharePoint, sur un espace géré par l'informatique.",
     "type_disk_image": "Gardez-la sur un espace de stockage : elle ne s'ouvre pas depuis SharePoint.",
     "type_linked": "Il peut dépendre d'images ou de plans voisins. Vérifiez les liens après la migration."
+  },
+  "content": {
+    "title": "Contenu des documents",
+    "help": "Les PDF, Word, Excel et formats voisins sont lus sur ce poste. Seules les catégories repérées sont enregistrées, jamais le texte.",
+    "listTitle": "Documents non lus ou lus en partie",
+    "rescan": "Relancer en lisant le contenu",
+    "never_one": "Le contenu de {{files}} document n'a pas été lu : il est jugé sur son nom et son dossier. L'analyse date d'avant la v2.8, ou la lecture était désactivée.",
+    "never_other": "Le contenu de {{files}} documents n'a pas été lu : ils sont jugés sur leur nom et leur dossier. L'analyse date d'avant la v2.8, ou la lecture était désactivée.",
+    "summary_one": "Contenu lu pour {{files}} document sur {{total}}.",
+    "summary_other": "Contenu lu pour {{files}} documents sur {{total}}.",
+    "no_text": "Numérisés, sans texte",
+    "no_textHelp": "Ce sont des images de pages : l'application ne sait pas les lire. Vérifiez-les à l'œil.",
+    "protected": "Protégés par mot de passe",
+    "protectedHelp": "Un mot de passe signale souvent un contenu sensible. Demandez à leur propriétaire.",
+    "error": "Illisibles",
+    "errorHelp": "Fichier abîmé, inaccessible, ou d'un format non reconnu.",
+    "partial": "Lus en partie",
+    "partialHelp": "Documents très longs ou en partie illisibles : seule une partie a été examinée.",
+    "too_large": "Trop gros",
+    "too_largeHelp": "Plus de 50 Mo : jugés sur leur nom et leur dossier.",
+    "offline": "Conservés hors ligne",
+    "offlineHelp": "Les lire les ferait télécharger : l'application s'en abstient.",
+    "not_read": "Non lus",
+    "not_readHelp": "Lecture désactivée, ou analyse arrêtée avant ces fichiers."
   }
 }

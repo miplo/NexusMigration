@@ -2,7 +2,7 @@
 // diagnostic et le plan, visite chaque page. Échoue à la première erreur.
 // Usage : node check-window.mjs <exécutable> [capture.png]
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -75,6 +75,10 @@ if (shown.trim() !== "") {
   writeFileSync(join(folder, "Urbanisme/plan.txt"), "plan");
   writeFileSync(join(folder, "CIAS/Certificat MDPH.pdf"), "certificat");
   writeFileSync(join(folder, "Urbanisme/suivi.accdb"), "base");
+  // Documents fictifs, aux noms anodins, et deux copies abîmées.
+  cpSync(".github/essai", join(folder, "Documents"), { recursive: true });
+  writeFileSync(join(folder, "Documents/abime.pdf"), "%PDF-1.7 fichier tronqué");
+  writeFileSync(join(folder, "Documents/abime.docx"), Buffer.from("PK\x03\x04 fichier tronqué", "latin1"));
   writeFileSync(join(folder, "Urbanisme/zonage.pdf"), "même contenu");
   writeFileSync(join(folder, "Urbanisme/zonage - Copie.pdf"), "même contenu");
   await click("Nouvelle analyse", menu);
@@ -97,8 +101,17 @@ if (shown.trim() !== "") {
   console.log("Pages visitées, dernière :", await title());
   await click("Données sensibles", menu);
   await until("motif en toutes lettres", async () => /Santé ou social\s: MDPH/.test(await text()));
+  // Le contenu fait foi : ces noms ne disent rien.
+  const list = await text();
+  for (const name of ["courrier.pdf", "lettre.doc", "note.docx", "liste.xls"]) {
+    if (!new RegExp(`Documents/${name.replace(".", "\\.")}\\s+Restreint\\s+[^\\n]*Numéro de sécurité sociale`).test(list)) problems.push(`Contenu non reconnu : ${name}`);
+  }
+  await until("bilan de lecture", async () => {
+    const seen = await text();
+    return /1\s+Numérisés, sans texte/.test(seen) && /1\s+Protégés par mot de passe/.test(seen) && /2\s+Illisibles/.test(seen);
+  });
   await click("Notes de version", menu);
-  await until("notes en français", async () => (await text()).includes("Décisions, doublons renommés"));
+  await until("notes en français", async () => (await text()).includes("Lecture des PDF, Word et Excel"));
   await click("Fermer");
   // Une décision se note, compte dans l'avancement et s'affiche.
   await click("Architecture cible", menu);

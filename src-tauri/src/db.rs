@@ -301,13 +301,15 @@ pub struct AuditTarget {
     /// Absente pour un dossier.
     pub size: Option<u64>,
     pub sensitivity_reasons: Option<String>,
+    /// Contenu lu, en entier ou en partie, dans un processus de lecture.
+    pub content_read: bool,
 }
 
 /// Efface les contrôles de noms d'une analyse et liste ses éléments.
 pub fn reset_audit(conn: &Connection, session_id: i64) -> DbResult<Vec<AuditTarget>> {
     conn.execute("DELETE FROM audit_issues WHERE session_id = ?1", params![session_id])?;
     conn.execute("UPDATE scanned_files SET proposed_name = NULL, proposed_path = NULL WHERE session_id = ?1", params![session_id])?;
-    let mut stmt = conn.prepare("SELECT id, relative_path, size_bytes, attributes = 16, sensitivity_reasons FROM scanned_files WHERE session_id = ?1 ORDER BY id")?;
+    let mut stmt = conn.prepare("SELECT id, relative_path, size_bytes, attributes = 16, sensitivity_reasons, content_status IS NOT NULL FROM scanned_files WHERE session_id = ?1 ORDER BY id")?;
     let items = stmt
         .query_map(params![session_id], |r| {
             let is_dir: bool = r.get(3)?;
@@ -317,6 +319,7 @@ pub fn reset_audit(conn: &Connection, session_id: i64) -> DbResult<Vec<AuditTarg
                 relative_path: r.get(1)?,
                 size: (!is_dir).then(|| u64::try_from(size).unwrap_or(0)),
                 sensitivity_reasons: r.get(4)?,
+                content_read: r.get(5)?,
             })
         })?
         .collect::<Result<_, _>>()?;
@@ -379,7 +382,8 @@ fn ensure_sensitivity_columns(conn: &Connection) -> DbResult<()> {
     if !cols.iter().any(|c| c == "sensitivity_reasons") {
         conn.execute("ALTER TABLE scanned_files ADD COLUMN sensitivity_reasons TEXT", [])?;
     }
-    Ok(())
+    // Lecture du contenu (v2.8) : vide si elle n'a pas été tentée.
+    ensure_columns(conn, "scanned_files", &[("content_status", "TEXT")])
 }
 
 /// Colonnes de projection cible, ajoutées aux bases existantes.
@@ -1484,6 +1488,51 @@ pub fn decision_progress(conn: &Connection, session_id: i64) -> DbResult<Vec<Dec
     Ok(rows)
 }
 
+pub fn set_content_status(conn: &Connection, file_id: i64, status: &str) -> DbResult<()> {
+    conn.execute("UPDATE scanned_files SET content_status = ?1 WHERE id = ?2", params![status, file_id])?;
+    Ok(())
+}
+
+/// Condition SQL : fichier dont l'application sait lire le contenu.
+fn is_document_sql() -> String {
+    let list = crate::doc_text::EXTENSIONS.iter().map(|e| format!("'{e}'")).collect::<Vec<_>>().join(", ");
+    format!("attributes <> 16 AND size_bytes > 0 AND lower(COALESCE(extension, '')) IN ({list})")
+}
+
+/// Nombre de documents par résultat de lecture (`not_read` : pas tentée).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ContentCount {
+    pub status: String,
+    pub files: i64,
+}
+
+pub fn content_counts(conn: &Connection, session_id: i64) -> DbResult<Vec<ContentCount>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT COALESCE(content_status, 'not_read') AS s, count(*) FROM scanned_files
+         WHERE session_id = ?1 AND {} GROUP BY s ORDER BY s",
+        is_document_sql()
+    ))?;
+    let rows = stmt.query_map(params![session_id], |r| Ok(ContentCount { status: r.get(0)?, files: r.get(1)? }))?.collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
+/// Document dont le contenu n'a pas été lu en entier.
+#[derive(Debug, Clone, Serialize)]
+pub struct ContentGap {
+    pub relative_path: String,
+    pub status: String,
+}
+
+pub fn content_gaps(conn: &Connection, session_id: i64) -> DbResult<Vec<ContentGap>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT relative_path, COALESCE(content_status, 'not_read') FROM scanned_files
+         WHERE session_id = ?1 AND content_status IS NOT 'read' AND {} ORDER BY relative_path",
+        is_document_sql()
+    ))?;
+    let rows = stmt.query_map(params![session_id], |r| Ok(ContentGap { relative_path: r.get(0)?, status: r.get(1)? }))?.collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
 /// Fichier sensible, pour l'export.
 pub struct SensitiveRow {
     pub relative_path: String,
@@ -1491,19 +1540,20 @@ pub struct SensitiveRow {
     pub reasons: Option<String>,
     pub size_bytes: i64,
     pub modified_at: String,
+    pub content_status: Option<String>,
     pub decision: Option<FileDecision>,
 }
 
 pub fn list_sensitive_rows(conn: &Connection, session_id: i64) -> DbResult<Vec<SensitiveRow>> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT sf.relative_path, sf.sensitivity_level, sf.sensitivity_reasons, sf.size_bytes, sf.modified_at, {DECISION_COLUMNS}
+        "SELECT sf.relative_path, sf.sensitivity_level, sf.sensitivity_reasons, sf.size_bytes, sf.modified_at, sf.content_status, {DECISION_COLUMNS}
          FROM scanned_files sf {DECISION_JOIN}
          WHERE sf.session_id = ?1 AND sf.sensitivity_level IN ('confidential', 'restricted') AND sf.attributes <> 16
          ORDER BY sf.sensitivity_level DESC, sf.relative_path"
     ))?;
     let rows = stmt
         .query_map(params![session_id, source_key(conn, session_id)?], |r| {
-            Ok(SensitiveRow { relative_path: r.get(0)?, level: r.get(1)?, reasons: r.get(2)?, size_bytes: r.get(3)?, modified_at: r.get(4)?, decision: read_decision(r, 5)? })
+            Ok(SensitiveRow { relative_path: r.get(0)?, level: r.get(1)?, reasons: r.get(2)?, size_bytes: r.get(3)?, modified_at: r.get(4)?, content_status: r.get(5)?, decision: read_decision(r, 6)? })
         })?
         .collect::<Result<_, _>>()?;
     Ok(rows)

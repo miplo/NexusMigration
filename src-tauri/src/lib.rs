@@ -1,6 +1,9 @@
 mod audit_export;
+#[doc(hidden)]
+pub mod content_reader;
 mod db;
 mod dlp_scanner;
+mod doc_text;
 mod duplicates;
 mod file_types;
 mod org_analyzer;
@@ -12,6 +15,8 @@ mod smb_scanner;
 mod structure_prescan;
 mod text_match;
 
+pub use content_reader::{serve as serve_content_reader, READER_ARGUMENT};
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -21,6 +26,7 @@ use serde::Serialize;
 use tauri::{Emitter, Manager, State};
 use tokio::sync::mpsc;
 
+use content_reader::ContentReader;
 use db::{
     AuditIssue as DbAuditIssue, AuditIssueType as DbAuditIssueType,
     AuditStatus as DbAuditStatus, IssueSeverity as DbIssueSeverity, ScannedFile,
@@ -293,7 +299,7 @@ fn ensure_audit_current(conn: &Connection, session_id: i64) -> Result<(), String
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     let items = db::reset_audit(&tx, session_id).map_err(failed)?;
     for item in items {
-        let found = dlp_scanner::reassess(&item.relative_path, item.sensitivity_reasons.as_deref());
+        let found = dlp_scanner::reassess(&item.relative_path, item.sensitivity_reasons.as_deref(), item.content_read);
         db::update_file_sensitivity(&tx, item.id, found.level, &found.reasons).map_err(failed)?;
         audit_item(&tx, &config, session_id, item.id, &item.relative_path, item.size)?;
     }
@@ -317,23 +323,34 @@ fn flush_batch(
     session_id: i64,
     audit_config: &AuditConfig,
     batch: &[ScannedItem],
+    reader: Option<&ContentReader>,
+    stop: &AtomicBool,
 ) -> Result<BatchOutcome, String> {
     // Contenus lus avant de réserver la base : un réseau lent ne doit pas figer
     // l'affichage des autres analyses.
-    let assessments: Vec<_> = batch
+    let mut assessments: Vec<(dlp_scanner::SensitivityAssessment, bool, Option<doc_text::ContentStatus>)> = batch
         .iter()
         .map(|item| {
             if item.is_dir {
-                (dlp_scanner::classify_text(&item.relative_path, None), false)
-            } else {
-                dlp_scanner::classify_file(&item.path, &item.relative_path, item.size_bytes)
+                return (dlp_scanner::classify_text(&item.relative_path, None), false, None);
             }
+            let (found, unreadable) = dlp_scanner::classify_file(&item.path, &item.relative_path, item.size_bytes);
+            (found, unreadable, None)
         })
         .collect();
+    if let Some(reader) = reader {
+        let ranks: Vec<usize> = (0..batch.len())
+            .filter(|&i| !batch[i].is_dir && batch[i].size_bytes > 0 && doc_text::is_document(&batch[i].name))
+            .collect();
+        let documents: Vec<_> = ranks.iter().map(|&i| content_reader::Document { path: &batch[i].path, relative_path: &batch[i].relative_path }).collect();
+        for (&i, (found, status)) in ranks.iter().zip(reader.read(&documents, stop)) {
+            assessments[i] = (found, false, status);
+        }
+    }
     let conn = db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
     let tx = conn.unchecked_transaction().map_err(|e| format!("Échec démarrage transaction : {e}"))?;
     let mut outcome = BatchOutcome::default();
-    for (item, (dlp, content_unreadable)) in batch.iter().zip(assessments) {
+    for (item, (dlp, content_unreadable, content_status)) in batch.iter().zip(assessments) {
         if content_unreadable {
             outcome.unreadable.push(db::UnreadableItem { relative_path: item.relative_path.clone(), reason: "content".to_string() });
         }
@@ -347,6 +364,9 @@ fn flush_batch(
             .map_err(|e| format!("Échec insertion {} : {e}", item.relative_path))?;
         db::update_file_sensitivity(&tx, file_id, dlp.level, &dlp.reasons)
             .map_err(|e| format!("Échec sensibilité {} : {e}", item.relative_path))?;
+        if let Some(status) = content_status {
+            db::set_content_status(&tx, file_id, status.as_str()).map_err(|e| format!("Échec lecture {} : {e}", item.relative_path))?;
+        }
         let size = (!item.is_dir).then_some(item.size_bytes);
         outcome.issues += audit_item(&tx, audit_config, session_id, file_id, &item.relative_path, size)?;
     }
@@ -369,6 +389,7 @@ fn flush_batch(
 #[tauri::command]
 async fn start_scan(
     source_path: String,
+    read_contents: bool,
     window: tauri::Window,
     state: State<'_, AppState>,
 ) -> Result<i64, String> {
@@ -398,7 +419,8 @@ async fn start_scan(
     let emit = |payload: ScanProgressPayload| {
         let _ = window.emit(SCAN_PROGRESS_EVENT, payload);
     };
-    scan_into_session(&state.db, session_id, source_path, cancel, emit).await?;
+    let reader = read_contents.then(|| ContentReader::new(std::env::current_exe().ok()));
+    scan_into_session(&state.db, session_id, source_path, cancel, reader.as_ref(), emit).await?;
     Ok(session_id)
 }
 
@@ -408,6 +430,7 @@ async fn scan_into_session(
     session_id: i64,
     source_path: String,
     cancel: Arc<AtomicBool>,
+    reader: Option<&ContentReader>,
     emit: impl Fn(ScanProgressPayload),
 ) -> Result<(), String> {
     let scanner = SmbScanner::new(ScanOptions::default());
@@ -493,7 +516,7 @@ async fn scan_into_session(
             ScanEvent::Item(item) => {
                 batch.push(item);
                 if batch.len() >= BATCH_SIZE {
-                    match flush_batch(db, session_id, &audit_config, &batch) {
+                    match flush_batch(db, session_id, &audit_config, &batch, reader, &cancel) {
                         Ok(done) => {
                             issues_found += done.issues;
                             sensitive_found += done.sensitive;
@@ -522,7 +545,7 @@ async fn scan_into_session(
 
     // Flush final du lot restant (sauf si le scan a déjà échoué en base).
     if outcome.is_ok() && !batch.is_empty() {
-        match flush_batch(db, session_id, &audit_config, &batch) {
+        match flush_batch(db, session_id, &audit_config, &batch, reader, &cancel) {
             Ok(done) => {
                 issues_found += done.issues;
                 sensitive_found += done.sensitive;
@@ -1240,6 +1263,21 @@ fn save_decisions(session_id: String, paths: Vec<String>, decision: Option<db::F
     db::save_decisions(&conn, id, &paths, decision.as_ref()).map_err(|e| format!("Enregistrement de la décision impossible : {e}"))
 }
 
+/// Lecture du contenu des documents : combien, et avec quel résultat.
+#[tauri::command(async)]
+fn get_content_counts(session_id: String, state: State<'_, AppState>) -> Result<Vec<db::ContentCount>, String> {
+    let id: i64 = session_id.parse().map_err(|_| format!("session_id invalide : {session_id:?}"))?;
+    let conn = state.db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+    db::content_counts(&conn, id).map_err(|e| format!("Bilan de lecture impossible : {e}"))
+}
+
+#[tauri::command(async)]
+fn list_content_gaps(session_id: String, state: State<'_, AppState>) -> Result<Vec<db::ContentGap>, String> {
+    let id: i64 = session_id.parse().map_err(|_| format!("session_id invalide : {session_id:?}"))?;
+    let conn = state.db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+    db::content_gaps(&conn, id).map_err(|e| format!("Liste des documents non lus impossible : {e}"))
+}
+
 #[tauri::command(async)]
 fn get_decision_progress(session_id: String, state: State<'_, AppState>) -> Result<Vec<db::DecisionProgress>, String> {
     let id: i64 = session_id.parse().map_err(|_| format!("session_id invalide : {session_id:?}"))?;
@@ -1518,6 +1556,8 @@ pub fn run() {
             get_release_notes,
             save_decisions,
             get_decision_progress,
+            get_content_counts,
+            list_content_gaps,
             export_sensitive_csv,
             get_obsolete_years,
             set_obsolete_years,
@@ -1669,7 +1709,7 @@ mod tests {
         std::thread::spawn(move || {
             let db = Mutex::new(conn);
             let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
-            let result = runtime.block_on(scan_into_session(&db, sid, source, Arc::new(AtomicBool::new(false)), |_| {}));
+            let result = runtime.block_on(scan_into_session(&db, sid, source, Arc::new(AtomicBool::new(false)), None, |_| {}));
             let status = db::get_session(&db.lock().unwrap(), sid).unwrap().unwrap().status;
             let _ = tx.send((result, status));
         });
@@ -1703,7 +1743,7 @@ mod tests {
     /// Le moteur lit et propose ; seuls ses exports et sa base sont écrits.
     #[test]
     fn aucune_commande_ne_modifie_les_fichiers_analyses() {
-        let sources = [include_str!("lib.rs"), include_str!("audit_export.rs"), include_str!("projector.rs"), include_str!("remediator.rs"), include_str!("smb_scanner.rs"), include_str!("duplicates.rs"), include_str!("file_types.rs")];
+        let sources = [include_str!("lib.rs"), include_str!("audit_export.rs"), include_str!("projector.rs"), include_str!("remediator.rs"), include_str!("smb_scanner.rs"), include_str!("duplicates.rs"), include_str!("file_types.rs"), include_str!("doc_text.rs"), include_str!("content_reader.rs")];
         for source in sources {
             let code = source.split("#[cfg(test)]").next().unwrap();
             for call in ["fs::rename", "fs::copy", "fs::remove", "set_times"] {
@@ -1725,7 +1765,7 @@ mod tests {
         let conn = db::init_db(":memory:").unwrap();
         let sid = db::create_session(&conn, "s", root.to_str().unwrap()).unwrap();
         let conn = Mutex::new(conn);
-        flush_batch(&conn, sid, &AuditConfig::default(), &items).unwrap();
+        flush_batch(&conn, sid, &AuditConfig::default(), &items, None, &AtomicBool::new(false)).unwrap();
         let conn = conn.into_inner().unwrap();
         let status = |p: &str| -> String {
             conn.query_row("SELECT audit_status FROM scanned_files WHERE relative_path = ?1", [p], |r| r.get(0)).unwrap()
