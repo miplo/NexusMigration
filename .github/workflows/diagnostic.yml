@@ -23,4 +23,5 @@ jobs:
       - run: node .github/scripts/ancien.mjs "$env:LOCALAPPDATA\NexusMigration\tauri-app.exe"
       - run: Start-Sleep 3; Start-Process ".\2.8.0.exe" -ArgumentList "/S" -Wait
       - run: node .github/scripts/check-window.mjs "$env:LOCALAPPDATA\NexusMigration\tauri-app.exe"
-      - run: Start-Sleep 3; "MESURE processus restants : " + @(Get-Process tauri-app -ErrorAction SilentlyContinue).Count
+      - run: |
+          Start-Sleep 3; "MESURE processus restants : " + @(Get-Process tauri-app -ErrorAction SilentlyContinue).Count
