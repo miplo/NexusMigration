@@ -1,0 +1,26 @@
+name: Diagnostic
+on:
+  push:
+    branches: [diagnostic-windows]
+permissions:
+  contents: read
+jobs:
+  fenetre:
+    name: maj 2.7.0 vers 2.8.0
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: |
+          $k = "HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments"
+          New-Item -Path $k -Force | Out-Null
+          New-ItemProperty -Path $k -Name "tauri-app.exe" -Value "--remote-debugging-port=9222 --remote-allow-origins=*" -Force | Out-Null
+          foreach ($v in "2.7.0","2.8.0") { Invoke-WebRequest "https://github.com/miplo/NexusMigration/releases/download/v$v/NexusMigration_${v}_x64-setup.exe" -OutFile "$v.exe" }
+          "EMPREINTE " + (Get-FileHash 2.8.0.exe).Hash
+          Start-Process ".\2.7.0.exe" -ArgumentList "/S" -Wait
+      - run: node .github/scripts/ancien.mjs "$env:LOCALAPPDATA\NexusMigration\tauri-app.exe"
+      - run: Start-Sleep 3; Start-Process ".\2.8.0.exe" -ArgumentList "/S" -Wait
+      - run: node .github/scripts/check-window.mjs "$env:LOCALAPPDATA\NexusMigration\tauri-app.exe"
+      - run: Start-Sleep 3; "MESURE processus restants : " + @(Get-Process tauri-app -ErrorAction SilentlyContinue).Count

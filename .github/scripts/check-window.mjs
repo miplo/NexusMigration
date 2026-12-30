@@ -133,6 +133,22 @@ if (shown.trim() !== "") {
   await until("fermeture de la seconde ouverture", () => closed);
   await until("première fenêtre toujours active", async () => exited === null && (await title()) === "Données sensibles");
 }
+{
+  await click("Toutes les analyses", menu); await wait(800); console.log("LISTE :", JSON.stringify((await text()).slice(200, 700)));
+  const analyse = async (dossier, lire) => {
+    await click("Nouvelle analyse", menu); await wait(300);
+    await run(`(() => { const i = document.querySelector("#source-path"); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(i, ${JSON.stringify(dossier)}); i.dispatchEvent(new Event("input", { bubbles: true })); const c = document.querySelector("input[type=checkbox]"); if (c.checked !== ${lire}) c.click(); })()`);
+    await wait(200); const t0 = Date.now(); await click("Lancer l'analyse complète");
+    for (let i = 0; i < 2400 && (await title()) !== "Synthèse"; i += 1) await wait(250);
+    return ((Date.now() - t0) / 1000).toFixed(1);
+  };
+  const gros = mkdtempSync(join(tmpdir(), "gros-"));
+  const noms = ["courrier.pdf", "lettre.doc", "note.docx", "liste.xls"];
+  for (let i = 0; i < 3000; i += 1) cpSync(join(".github/essai", noms[i % 4]), join(gros, `d${i}${noms[i % 4].slice(noms[i % 4].lastIndexOf("."))}`));
+  console.log("MESURE sans lecture :", await analyse(gros, false), "s");
+  console.log("MESURE avec lecture :", await analyse(gros, true), "s");
+  await click("Données sensibles", menu); await wait(1500); console.log("MESURE bilan :", JSON.stringify((await text()).slice(240, 420)));
+}
 const capture = await send("Page.captureScreenshot");
 if (capture.result?.data) writeFileSync(shot, Buffer.from(capture.result.data, "base64"));
 console.log("Navigateur :", (await send("Browser.getVersion")).result?.product);
