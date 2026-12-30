@@ -73,7 +73,10 @@ if (shown.trim() !== "") {
   writeFileSync(join(folder, "RH/Paie/bulletin_de_paie.txt"), "salaire");
   writeFileSync(join(folder, "CIAS/dossier social.txt"), "x");
   writeFileSync(join(folder, "Urbanisme/plan.txt"), "plan");
-  writeFileSync(join(folder, "CIAS/Certificat MDPH.pdf"), "x");
+  writeFileSync(join(folder, "CIAS/Certificat MDPH.pdf"), "certificat");
+  writeFileSync(join(folder, "Urbanisme/suivi.accdb"), "base");
+  writeFileSync(join(folder, "Urbanisme/zonage.pdf"), "même contenu");
+  writeFileSync(join(folder, "Urbanisme/zonage - Copie.pdf"), "même contenu");
   await click("Nouvelle analyse", menu);
   await until("champ du dossier", () => run("!!document.querySelector('#source-path')"));
   await run(`(() => { const i = document.querySelector("#source-path"); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(i, ${JSON.stringify(folder)}); i.dispatchEvent(new Event("input", { bubbles: true })); })()`);
@@ -86,7 +89,7 @@ if (shown.trim() !== "") {
   await click("Architecture cible", menu);
   await until("bouton du plan", () => click("Proposer un plan"));
   await until("plan", async () => (await text()).includes("SITE-RH"));
-  for (const name of ["Toutes les analyses", "Synthèse", "Structure des dossiers", "Noms et chemins", "Données sensibles", "Diagnostic", "Architecture cible"]) {
+  for (const name of ["Toutes les analyses", "Synthèse", "Structure des dossiers", "Compatibilité", "Données sensibles", "Diagnostic", "Architecture cible"]) {
     await click(name, menu);
     await until(`page « ${name} »`, async () => (await title()) === name);
     await wait(300);
@@ -95,8 +98,21 @@ if (shown.trim() !== "") {
   await click("Données sensibles", menu);
   await until("motif en toutes lettres", async () => /Santé ou social\s: MDPH/.test(await text()));
   await click("Notes de version", menu);
-  await until("notes en français", async () => (await text()).includes("Données sensibles mieux repérées"));
+  await until("notes en français", async () => (await text()).includes("Décisions, doublons renommés"));
   await click("Fermer");
+  // Une décision se note, compte dans l'avancement et s'affiche.
+  await click("Architecture cible", menu);
+  await until("copie renommée reconnue", async () => /Doublons[\s\S]{0,120}?\b1 fichier/.test(await text()));
+  await until("base Access à part", async () => /À traiter à part\s+0 \/ 1 décidés/.test(await text()));
+  await click("À arbitrer", "document.querySelector('main')");
+  await until("bouton Décider", () => click("Décider"));
+  await until("choix", () => run(`(() => { const r = document.querySelector("dialog input[value=keep]"); r?.click(); return !!r; })()`));
+  await wait(200);
+  await click("Enregistrer", "document.querySelector('dialog')");
+  await until("décision enregistrée", async () => /À arbitrer\s+1 \/ \d+ décidés/.test(await text()));
+  await click("Synthèse", menu);
+  await click("Données sensibles", menu);
+  await until("export des données sensibles proposé", async () => (await text()).includes("Exporter en CSV"));
   // Une seconde ouverture doit s'arrêter d'elle-même et laisser la première intacte.
   const second = spawn(exe, [], { stdio: "ignore" });
   let closed = false;

@@ -6,7 +6,8 @@
 //! fichiers anciens (« à examiner »).
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use chrono::{DateTime, Utc};
 use rusqlite::Connection;
@@ -14,7 +15,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::{self, ClassificationRule, ProjectionFileRow, SensitivityLevel};
 use crate::dlp_scanner::HEALTH_REASON_PREFIX;
-use crate::org_analyzer::{hash_file, is_trivial_name, DEFAULT_OBSOLETE_DAYS, HASH_MAX_BYTES};
+use crate::duplicates::{self, Candidate, Doubt};
+use crate::file_types;
+use crate::org_analyzer::is_trivial_name;
 use crate::remediator::{apply_collision_suffix, plan_renames, split_segments, truncate_path, PlanEntry, MAX_PATH_LENGTH};
 use crate::text_match::{contains_term, fold, words, Tolerance};
 
@@ -92,6 +95,8 @@ pub enum ProjectionAction {
     Migrate,
     /// Donnée de santé ou fichier restreint : une personne doit décider.
     Arbitrate,
+    /// Base de données, archive Outlook… : une simple copie ne convient pas.
+    Separate,
     /// Aucune règle ne reconnaît ce fichier.
     Classify,
     /// Non modifié depuis longtemps : à conserver, archiver ou éliminer.
@@ -103,12 +108,13 @@ pub enum ProjectionAction {
 }
 
 impl ProjectionAction {
-    pub const ALL: [Self; 6] = [Self::Migrate, Self::Arbitrate, Self::Classify, Self::Examine, Self::Duplicate, Self::Empty];
+    pub const ALL: [Self; 7] = [Self::Migrate, Self::Arbitrate, Self::Separate, Self::Classify, Self::Examine, Self::Duplicate, Self::Empty];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Migrate => "migrate",
             Self::Arbitrate => "arbitrate",
+            Self::Separate => "separate",
             Self::Classify => "classify",
             Self::Examine => "examine",
             Self::Duplicate => "duplicate",
@@ -125,6 +131,7 @@ impl ProjectionAction {
         match self {
             Self::Migrate => "Migrer",
             Self::Arbitrate => "À arbitrer",
+            Self::Separate => "À traiter à part",
             Self::Classify => "À classer",
             Self::Examine => "À examiner (ancien)",
             Self::Duplicate => "Doublon",
@@ -167,12 +174,15 @@ pub struct ProjectionSummary {
     pub sites: Vec<ProjectionSiteSummary>,
     pub migrate: Tally,
     pub arbitrate: Tally,
+    pub separate: Tally,
     pub classify: Tally,
     pub examine: Tally,
     pub duplicate: Tally,
     pub empty: Tally,
     /// Fichiers à migrer qui pourraient être des doublons, sans certitude.
     pub unverified_duplicates: i64,
+    /// Seuil d'ancienneté employé pour ce plan.
+    pub obsolete_threshold_days: i64,
 }
 
 /// Proposition calculée pour un fichier (avant écriture en base).
@@ -291,6 +301,9 @@ fn decide(file: &ProjectionFileRow, corrected: &str, rules: &[ClassificationRule
     if matched.is_none() && level == SensitivityLevel::Restricted {
         return Decision::without_target(ProjectionAction::Arbitrate, found());
     }
+    if let Some(kind) = file_types::unsuitable(&file.name).filter(|&k| file_types::needs_other_handling(k)) {
+        return Decision::without_target(ProjectionAction::Separate, kind.as_str().to_string());
+    }
     if file.modified_at < cutoff {
         return Decision::without_target(ProjectionAction::Examine, file.modified_at.format("%Y-%m-%d").to_string());
     }
@@ -307,59 +320,51 @@ fn decide(file: &ProjectionFileRow, corrected: &str, rules: &[ClassificationRule
     }
 }
 
-/// Doublons : même taille et même nom, puis comparaison du contenu (SHA-256).
-///
-/// Seul un contenu identique fait un doublon. Copie retenue : la plus sensible
-/// (son emplacement est le plus protégé), puis le chemin le plus court.
+/// Copie retenue parmi des contenus identiques : la plus sensible (son
+/// emplacement est le plus protégé), puis celle qui n'est pas nommée « Copie
+/// de… », puis le chemin le plus court.
 fn mark_duplicates(
     files: &[ProjectionFileRow],
     decisions: &mut [Decision],
     root: &Path,
     session_id: i64,
+    stop: &AtomicBool,
     progress: ProjectionProgressCallback<'_>,
-) {
-    let mut candidates: HashMap<(i64, String), Vec<usize>> = HashMap::new();
-    for (idx, file) in files.iter().enumerate() {
-        if !matches!(decisions[idx].action, ProjectionAction::Empty | ProjectionAction::Examine) {
-            candidates.entry((file.size_bytes, fold(&file.name))).or_default().push(idx);
-        }
-    }
-    let groups: Vec<Vec<usize>> = candidates.into_values().filter(|g| g.len() > 1).collect();
-    let total: i64 = groups.iter().map(|g| g.len() as i64).sum();
-    let report = |done: i64| {
-        let ratio = if total > 0 { done as f64 / total as f64 } else { 1.0 };
+) -> Result<(), String> {
+    let ranks: Vec<usize> = (0..files.len())
+        .filter(|&i| !matches!(decisions[i].action, ProjectionAction::Empty | ProjectionAction::Examine))
+        .collect();
+    let candidates: Vec<Candidate> = ranks.iter().map(|&i| Candidate { path: &files[i].relative_path, size: files[i].size_bytes }).collect();
+    let report = |ratio: f64, done: i64, total: i64| {
         emit_progress(progress, session_id, ProjectionStep::Deduplicating, 60.0 + ratio * 30.0, done, total);
     };
-    report(0);
-
-    let mut by_content: HashMap<String, Vec<usize>> = HashMap::new();
-    let mut done = 0;
-    for idx in groups.into_iter().flatten() {
-        let file = &files[idx];
-        if file.size_bytes > HASH_MAX_BYTES {
-            decisions[idx].note = Some(NOTE_TOO_LARGE);
-        } else {
-            match hash_file(&root.join(file.relative_path.replace('/', std::path::MAIN_SEPARATOR_STR))) {
-                Some(hash) => by_content.entry(hash).or_default().push(idx),
-                None => decisions[idx].note = Some(NOTE_UNREADABLE),
-            }
-        }
-        done += 1;
-        if done % 250 == 0 || done == total {
-            report(done);
+    report(0.0, 0, candidates.len() as i64);
+    let found = duplicates::find(root, &candidates, stop, &report)?;
+    for (group, doubt) in found.doubtful {
+        for member in group {
+            decisions[ranks[member]].note = Some(match doubt {
+                Doubt::Large => NOTE_TOO_LARGE,
+                Doubt::Unreadable => NOTE_UNREADABLE,
+            });
         }
     }
-
-    for mut same in by_content.into_values().filter(|g| g.len() > 1) {
-        same.sort_by_key(|&i| {
+    for group in found.identical {
+        let mut same: Vec<usize> = group.into_iter().map(|member| ranks[member]).collect();
+        same.sort_by_cached_key(|&i| {
             let f = &files[i];
-            (std::cmp::Reverse(f.sensitivity_level.rank()), f.relative_path.chars().count(), f.relative_path.clone())
+            (
+                std::cmp::Reverse(f.sensitivity_level.rank()),
+                duplicates::looks_like_copy(&f.relative_path),
+                f.relative_path.chars().count(),
+                f.relative_path.clone(),
+            )
         });
         let kept = files[same[0]].relative_path.clone();
         for &copy in &same[1..] {
             decisions[copy] = Decision::without_target(ProjectionAction::Duplicate, kept.clone());
         }
     }
+    Ok(())
 }
 
 /// Deux fichiers différents ne visent jamais le même emplacement.
@@ -386,6 +391,7 @@ pub struct ProjectionInput {
     /// Tous les éléments, dossiers compris : ils fixent les noms corrigés.
     entries: Vec<(i64, PlanEntry)>,
     rename_rules: Vec<db::RenameRule>,
+    obsolete_days: i64,
 }
 
 pub fn load_projection_input(conn: &Connection, sid: i64) -> Result<ProjectionInput, String> {
@@ -399,6 +405,7 @@ pub fn load_projection_input(conn: &Connection, sid: i64) -> Result<ProjectionIn
         files: db::list_files_for_projection(conn, sid).map_err(read)?,
         entries: db::list_plan_entries(conn, sid).map_err(read)?,
         rename_rules: db::list_rename_rules(conn, sid).map_err(read)?,
+        obsolete_days: db::obsolete_years(conn).map_err(read)? * 365,
     })
 }
 
@@ -407,9 +414,10 @@ pub fn load_projection_input(conn: &Connection, sid: i64) -> Result<ProjectionIn
 pub fn compute_projection_decisions(
     input: &ProjectionInput,
     session_id: i64,
+    stop: &AtomicBool,
     progress: ProjectionProgressCallback<'_>,
-) -> Vec<Decision> {
-    let cutoff = Utc::now() - chrono::Duration::days(DEFAULT_OBSOLETE_DAYS);
+) -> Result<Vec<Decision>, String> {
+    let cutoff = Utc::now() - chrono::Duration::days(input.obsolete_days);
     let total = input.files.len() as i64;
     emit_progress(progress, session_id, ProjectionStep::Classifying, 0.0, 0, total);
     // Mêmes noms que ceux proposés dans « Noms et chemins ».
@@ -425,9 +433,9 @@ pub fn compute_projection_decisions(
             emit_progress(progress, session_id, ProjectionStep::Classifying, done as f64 / total as f64 * 60.0, done, total);
         }
     }
-    mark_duplicates(&input.files, &mut decisions, &PathBuf::from(&input.source_path), session_id, progress);
+    mark_duplicates(&input.files, &mut decisions, Path::new(&input.source_path), session_id, stop, progress)?;
     resolve_target_collisions(&mut decisions);
-    decisions
+    Ok(decisions)
 }
 
 /// Persiste **un lot** de décisions dans une seule transaction SQLite
@@ -526,7 +534,7 @@ pub fn project_session_to_target_with_progress(
     let sid: i64 = session_id.parse().map_err(|_| format!("session_id invalide : {session_id:?}"))?;
     let now = Utc::now();
     let input = load_projection_input(conn, sid)?;
-    let decisions = compute_projection_decisions(&input, sid, progress);
+    let decisions = compute_projection_decisions(&input, sid, &AtomicBool::new(false), progress)?;
     persist_projection_decisions(conn, &input.files, &decisions, sid, progress)?;
     emit_progress(
         progress,
@@ -536,14 +544,14 @@ pub fn project_session_to_target_with_progress(
         input.files.len() as i64,
         input.files.len() as i64,
     );
-    Ok(build_summary(sid, &input.files, &decisions, now))
+    Ok(build_summary(sid, &input.files, &decisions, input.obsolete_days, now))
 }
 
-pub fn build_summary_from(files: &[ProjectionFileRow], decisions: &[Decision], session_id: i64) -> ProjectionSummary {
-    build_summary(session_id, files, decisions, Utc::now())
+pub fn build_summary_from(input: &ProjectionInput, decisions: &[Decision], session_id: i64) -> ProjectionSummary {
+    build_summary(session_id, &input.files, decisions, input.obsolete_days, Utc::now())
 }
 
-fn build_summary(session_id: i64, files: &[ProjectionFileRow], decisions: &[Decision], now: DateTime<Utc>) -> ProjectionSummary {
+fn build_summary(session_id: i64, files: &[ProjectionFileRow], decisions: &[Decision], obsolete_days: i64, now: DateTime<Utc>) -> ProjectionSummary {
     let mut sites: HashMap<&str, ProjectionSiteSummary> = HashMap::new();
     let mut totals: HashMap<ProjectionAction, Tally> = HashMap::new();
     let mut unverified_duplicates = 0;
@@ -567,11 +575,13 @@ fn build_summary(session_id: i64, files: &[ProjectionFileRow], decisions: &[Deci
         sites,
         migrate: total(ProjectionAction::Migrate),
         arbitrate: total(ProjectionAction::Arbitrate),
+        separate: total(ProjectionAction::Separate),
         classify: total(ProjectionAction::Classify),
         examine: total(ProjectionAction::Examine),
         duplicate: total(ProjectionAction::Duplicate),
         empty: total(ProjectionAction::Empty),
         unverified_duplicates,
+        obsolete_threshold_days: obsolete_days,
     }
 }
 
@@ -581,6 +591,7 @@ fn explain(row: &db::TargetMigrationRow, action: Option<ProjectionAction>) -> St
     let mut text = match action {
         Some(ProjectionAction::Migrate) => format!("Règle {data}"),
         Some(ProjectionAction::Arbitrate) => format!("Destination à choisir ; repéré par {}", crate::dlp_scanner::reason_labels(data)),
+        Some(ProjectionAction::Separate) => file_types::describe(data).unwrap_or_default().to_string(),
         Some(ProjectionAction::Classify) => "Aucune règle ne correspond".to_string(),
         Some(ProjectionAction::Examine) => format!("Dernière modification le {data} ; vérifier la durée de conservation"),
         Some(ProjectionAction::Duplicate) => format!("Copie identique de {data}"),
@@ -588,7 +599,7 @@ fn explain(row: &db::TargetMigrationRow, action: Option<ProjectionAction>) -> St
         None => "Plan non calculé".to_string(),
     };
     match row.projection_note.as_deref() {
-        Some(NOTE_TOO_LARGE) => text.push_str(" ; doublon possible, non comparé (plus de 100 Mo)"),
+        Some(NOTE_TOO_LARGE) => text.push_str(" ; doublon possible : même taille, même début et même fin, contenu non lu en entier (plus de 100 Mo)"),
         Some(NOTE_UNREADABLE) => text.push_str(" ; doublon possible, non comparé (fichier illisible)"),
         _ => {}
     }
@@ -598,9 +609,10 @@ fn explain(row: &db::TargetMigrationRow, action: Option<ProjectionAction>) -> St
 /// Plan au format CSV : UTF-8 avec BOM et point-virgule, qu'Excel en français
 /// répartit en colonnes à l'ouverture.
 pub fn build_target_migration_csv(rows: &[db::TargetMigrationRow]) -> String {
-    let mut out = String::from("\u{FEFF}chemin_source;proposition;site_propose;bibliotheque;chemin_propose;sensibilite;explication\r\n");
+    let mut out = String::from("\u{FEFF}chemin_source;proposition;site_propose;bibliotheque;chemin_propose;sensibilite;explication;decision;destination_retenue;responsable;commentaire;decide_le\r\n");
     for row in rows {
         let action = row.projection_action.as_deref().and_then(ProjectionAction::parse);
+        let decided = crate::audit_export::decision_fields(row.decision.as_ref());
         out.push_str(&crate::audit_export::csv_line(&[
             &row.relative_path,
             action.map_or("", ProjectionAction::label),
@@ -609,6 +621,11 @@ pub fn build_target_migration_csv(rows: &[db::TargetMigrationRow]) -> String {
             row.projected_path.as_deref().unwrap_or_default(),
             crate::audit_export::sensitivity_label(&row.sensitivity_level),
             &explain(row, action),
+            &decided[0],
+            &decided[1],
+            &decided[2],
+            &decided[3],
+            &decided[4],
         ]));
     }
     out
@@ -777,6 +794,39 @@ mod tests {
     }
 
     #[test]
+    fn copie_renommee_et_seuil_regle() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = db::init_db(":memory:").unwrap();
+        let sid = db::create_session(&conn, "Plan", dir.path().to_str().unwrap()).unwrap();
+        std::fs::create_dir_all(dir.path().join("Tourisme")).unwrap();
+        for name in ["Tourisme/Rapport annuel.pdf", "Tourisme/Rapport (2).pdf"] {
+            std::fs::write(dir.path().join(name), [7u8; 64]).unwrap();
+            insert_file(&conn, sid, name, 64, 400, SensitivityLevel::Internal, None);
+        }
+        project(&conn, sid);
+        // L'original est retenu, même si le nom de la copie est plus court.
+        assert_eq!(row(&conn, "Tourisme/Rapport (2).pdf").projection_reason.as_deref(), Some("Tourisme/Rapport annuel.pdf"));
+        assert_eq!(proposal(&conn, "Tourisme/Rapport annuel.pdf").0, "migrate");
+
+        db::set_obsolete_years(&conn, 1).unwrap();
+        let summary = project(&conn, sid);
+        assert_eq!((summary.examine.files, summary.obsolete_threshold_days), (2, 365));
+    }
+
+    #[test]
+    fn types_inadaptes_a_part() {
+        let (conn, sid) = test_conn();
+        for rel in ["Compta/suivi.accdb", "Urbanisme/plan.dwg"] {
+            internal(&conn, sid, rel);
+        }
+        insert_file(&conn, sid, "CIAS/usagers.mdb", 50, 1, SensitivityLevel::Restricted, Some("nir"));
+        project(&conn, sid);
+        assert_eq!(proposal(&conn, "Compta/suivi.accdb"), no_target("separate"));
+        assert_eq!(proposal(&conn, "Urbanisme/plan.dwg").0, "migrate");
+        assert_eq!(proposal(&conn, "CIAS/usagers.mdb"), no_target("arbitrate"));
+    }
+
+    #[test]
     fn dossiers_exclus_du_plan() {
         let (conn, sid) = test_conn();
         internal(&conn, sid, "Urbanisme");
@@ -810,7 +860,7 @@ mod tests {
         project(&conn, sid);
         let csv = build_target_migration_csv(&db::get_target_migration_rows(&conn, sid, None).unwrap());
         let lines: Vec<&str> = csv.trim_start_matches('\u{FEFF}').lines().collect();
-        assert_eq!(lines[1], "CIAS/x.pdf;À arbitrer;;;;Restreint;\"Destination à choisir ; repéré par Numéro de sécurité sociale, Santé ou social : rqth\"");
+        assert_eq!(lines[1], "CIAS/x.pdf;À arbitrer;;;;Restreint;\"Destination à choisir ; repéré par Numéro de sécurité sociale, Santé ou social : rqth\";;;;;");
         assert!(lines[2].starts_with("\"Urbanisme/plan; v2.pdf\";Migrer;SITE-URBANISME;Documents;"));
         // Liste d'une seule catégorie, pour l'interface.
         assert_eq!(db::get_target_migration_rows(&conn, sid, Some("arbitrate")).unwrap().len(), 1);

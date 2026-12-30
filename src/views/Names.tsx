@@ -52,7 +52,7 @@ export default function Names({ data, onExport }: ViewProps & { onExport: () => 
           { key: "path", label: t("fields.path"), className: "w-[36%]", render: (i) => <PathText path={i.relative_path} /> },
           { key: "severity", label: t("fields.severity"), render: (i) => <SeverityBadge severity={i.severity} /> },
           { key: "problem", label: t("names.problem"), className: "w-[22%]", render: (i) => <><span className="block font-medium">{t(`issueType.${i.issue_type}`)}</span><span className="whitespace-pre-wrap text-muted">{issueDetail(i, t)}</span></> },
-          { key: "fix", label: t("names.fix"), className: "w-[34%]", render: (i) => (i.suggested_fix ? <PathText path={i.suggested_fix} /> : "—") },
+          { key: "fix", label: t("names.fix"), className: "w-[34%]", render: (i) => (i.issue_type.startsWith("type_") ? t(`issueAdvice.${i.issue_type}`) : i.suggested_fix ? <PathText path={i.suggested_fix} /> : "—") },
         ]}
       />
     </Panel>

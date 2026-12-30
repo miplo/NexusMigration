@@ -1,12 +1,12 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { DataTable, Empty, LevelBadge, Loading, Panel, PathText, Segments } from "../components/ui";
+import { Button, DataTable, Empty, LevelBadge, Loading, Panel, PathText, Segments } from "../components/ui";
 import type { ViewProps } from "../lib/analysis";
 import { reasonText } from "../lib/reasons";
 
 type Level = "all" | "restricted" | "confidential";
 
-export default function Sensitive({ data }: ViewProps) {
+export default function Sensitive({ data, onExport }: ViewProps & { onExport: () => void }) {
   const { t } = useTranslation();
   const [level, setLevel] = useState<Level>("all");
   const { sensitive } = data;
@@ -17,7 +17,10 @@ export default function Sensitive({ data }: ViewProps) {
   const active = count(level) > 0 ? level : "all";
   return (
     <Panel>
-      <p className="mb-4 max-w-prose text-muted">{t("sensitive.intro")}</p>
+      <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
+        <p className="max-w-prose text-muted">{t("sensitive.intro")}</p>
+        <Button icon="file" onClick={onExport}>{t("common.exportCsv")}</Button>
+      </div>
       <DataTable
         key={data.sessionId}
         rows={active === "all" ? sensitive : sensitive.filter((f) => f.sensitivity_level === active)}

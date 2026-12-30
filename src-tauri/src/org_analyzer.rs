@@ -1,15 +1,18 @@
 //! Étape A — diagnostic organisationnel 100 % local (aucun LLM, aucun cloud).
-//! Opère sur les lignes `scanned_files` ; SHA-256 uniquement sur les
-//! candidats doublons <= 100 Mo existant encore sur disque.
+//! Opère sur les lignes `scanned_files` ; seuls les doublons possibles sont
+//! relus sur le disque (`duplicates`).
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
-pub const DEFAULT_OBSOLETE_DAYS: i64 = 1825;
+use crate::duplicates::{self, Candidate};
+
+#[cfg(test)]
+const DEFAULT_OBSOLETE_DAYS: i64 = 1825;
 pub const ROT_THRESHOLD_PCT: f64 = 5.0;
-pub const HASH_MAX_BYTES: i64 = 100 * 1024 * 1024;
 type BranchAgg = (i64, i64, Option<DateTime<Utc>>, i64, i64);
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -248,14 +251,14 @@ pub(crate) fn hash_file(path: &Path) -> Option<String> {
 
 /// État SHA-256 incrémental (v1.2.3) : même algorithme que `sha256_hex`,
 /// mais alimenté par blocs successifs sans matérialiser tout le fichier.
-struct Sha256State {
+pub(crate) struct Sha256State {
     h: [u32; 8],
     buffer: Vec<u8>,
     total_len: u64,
 }
 
 impl Sha256State {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             h: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19],
             buffer: Vec::with_capacity(128),
@@ -263,7 +266,7 @@ impl Sha256State {
         }
     }
 
-    fn update(&mut self, mut data: &[u8]) {
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
         self.total_len = self.total_len.wrapping_add(data.len() as u64);
         if !self.buffer.is_empty() {
             let need = 64 - self.buffer.len();
@@ -282,7 +285,7 @@ impl Sha256State {
         self.buffer.extend_from_slice(data);
     }
 
-    fn finish_hex(mut self) -> String {
+    pub(crate) fn finish_hex(mut self) -> String {
         let bitlen = self.total_len.wrapping_mul(8);
         // Padding SHA-256 : 0x80, zéros jusqu'à 56 mod 64, puis longueur (BE).
         // `update` absorbe les blocs complets ; il reste < 64 octets en tampon.
@@ -387,6 +390,7 @@ fn session_source(conn: &Connection, sid: i64) -> Result<String, String> {
 pub struct OrgAnalysisInput {
     pub source_path: String,
     rows: Vec<FileRow>,
+    obsolete_days: i64,
 }
 
 /// Lecture des données du diagnostic (session + lignes) : à exécuter sous
@@ -394,7 +398,8 @@ pub struct OrgAnalysisInput {
 pub fn load_org_input(conn: &Connection, sid: i64) -> Result<OrgAnalysisInput, String> {
     let source_path = session_source(conn, sid)?;
     let rows = load_rows(conn, sid)?;
-    Ok(OrgAnalysisInput { source_path, rows })
+    let obsolete_days = crate::db::obsolete_years(conn).map_err(|e| e.to_string())? * 365;
+    Ok(OrgAnalysisInput { source_path, rows, obsolete_days })
 }
 
 /// Calcul du diagnostic à partir des données déjà chargées : aucun accès DB
@@ -402,9 +407,10 @@ pub fn load_org_input(conn: &Connection, sid: i64) -> Result<OrgAnalysisInput, S
 pub fn analyze_org_input(
     input: &OrgAnalysisInput,
     sid: i64,
+    stop: &AtomicBool,
     progress: &std::sync::mpsc::SyncSender<OrgAnalysisProgress>,
 ) -> Result<OrgDiagnosticReport, String> {
-    analyze_rows(sid, &input.source_path, &input.rows, DEFAULT_OBSOLETE_DAYS, Utc::now(), Some(&move |p| { let _ = progress.send(p); }))
+    analyze_rows(sid, &input.source_path, &input.rows, input.obsolete_days, Utc::now(), stop, Some(&move |p| { let _ = progress.send(p); }))
 }
 
 /// Compatibilité : charge (sous le verrou tenu par l'appelant) puis calcule.
@@ -414,10 +420,10 @@ pub fn analyze_org_input(
 pub fn analyze_session_organization(conn: &Connection, session_id: &str, progress: &std::sync::mpsc::SyncSender<OrgAnalysisProgress>) -> Result<OrgDiagnosticReport, String> {
     let sid: i64 = session_id.parse().map_err(|_| format!("session_id invalide : {session_id:?}"))?;
     let input = load_org_input(conn, sid)?;
-    analyze_org_input(&input, sid, progress)
+    analyze_org_input(&input, sid, &AtomicBool::new(false), progress)
 }
 
-fn analyze_rows(sid: i64, source_path: &str, rows: &[FileRow], threshold_days: i64, now: DateTime<Utc>, progress: OrgProgressCallback<'_>) -> Result<OrgDiagnosticReport, String> {
+fn analyze_rows(sid: i64, source_path: &str, rows: &[FileRow], threshold_days: i64, now: DateTime<Utc>, stop: &AtomicBool, progress: OrgProgressCallback<'_>) -> Result<OrgDiagnosticReport, String> {
     let cutoff = now - chrono::Duration::days(threshold_days);
     let root = PathBuf::from(source_path);
     let mut total_bytes: i64 = 0;
@@ -431,7 +437,7 @@ fn analyze_rows(sid: i64, source_path: &str, rows: &[FileRow], threshold_days: i
     let mut branch_map: HashMap<String, BranchAgg> = HashMap::new();
     let mut catch_map: HashMap<String, (i64, i64)> = HashMap::new();
     let mut deep_map: HashMap<String, i64> = HashMap::new();
-    let mut dup_map: HashMap<(String, i64), Vec<String>> = HashMap::new();
+    let mut comparable: Vec<Candidate> = Vec::new();
 
     let total_rows = rows.len() as i64;
     emit_progress(progress, sid, OrgAnalysisStep::Metrics, 0.0, 0, total_rows);
@@ -476,7 +482,7 @@ fn analyze_rows(sid: i64, source_path: &str, rows: &[FileRow], threshold_days: i
             }
         }
         if f.size_bytes > 0 && !trivial {
-            dup_map.entry((f.name.to_lowercase(), f.size_bytes)).or_default().push(f.relative_path.clone());
+            comparable.push(Candidate { path: &f.relative_path, size: f.size_bytes });
         }
         processed += 1;
         if processed % 500 == 0 {
@@ -485,43 +491,31 @@ fn analyze_rows(sid: i64, source_path: &str, rows: &[FileRow], threshold_days: i
         }
     }
     emit_progress(progress, sid, OrgAnalysisStep::Metrics, 40.0, processed, total_rows);
-    analyze_rows_tail(sid, source_path, now, threshold_days, total_bytes, &mut rot, is_trivial, is_obsolete, hist, max_depth, depth_sum, deep_files, deep_map, restricted, confidential, public_count, internal_count, sensitive_bytes, branch_map, catch_map, dup_map, &root, progress)
+    analyze_rows_tail(sid, source_path, now, threshold_days, total_bytes, &mut rot, is_trivial, is_obsolete, hist, max_depth, depth_sum, deep_files, deep_map, restricted, confidential, public_count, internal_count, sensitive_bytes, branch_map, catch_map, &comparable, &root, stop, progress)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn analyze_rows_tail(sid: i64, source_path: &str, now: DateTime<Utc>, threshold_days: i64, total_bytes: i64, rot: &mut RotBreakdown, is_trivial: HashSet<String>, is_obsolete: HashSet<String>, hist: DepthHistogram, max_depth: i64, depth_sum: i64, deep_files: i64, deep_map: HashMap<String, i64>, restricted: i64, confidential: i64, public_files: i64, internal_files: i64, sensitive_bytes: i64, branch_map: HashMap<String, BranchAgg>, catch_map: HashMap<String, (i64, i64)>, dup_map: HashMap<(String, i64), Vec<String>>, root: &Path, progress: OrgProgressCallback<'_>) -> Result<OrgDiagnosticReport, String> {
+fn analyze_rows_tail(sid: i64, source_path: &str, now: DateTime<Utc>, threshold_days: i64, total_bytes: i64, rot: &mut RotBreakdown, is_trivial: HashSet<String>, is_obsolete: HashSet<String>, hist: DepthHistogram, max_depth: i64, depth_sum: i64, deep_files: i64, deep_map: HashMap<String, i64>, restricted: i64, confidential: i64, public_files: i64, internal_files: i64, sensitive_bytes: i64, branch_map: HashMap<String, BranchAgg>, catch_map: HashMap<String, (i64, i64)>, comparable: &[Candidate], root: &Path, stop: &AtomicBool, progress: OrgProgressCallback<'_>) -> Result<OrgDiagnosticReport, String> {
     let total_files_all = (hist.level_0_2_files + hist.level_3_4_files + hist.level_5_plus_files).max(0);
     emit_progress(progress, sid, OrgAnalysisStep::Duplicates, 45.0, 0, total_files_all);
+    let found = duplicates::find(root, comparable, stop, &|ratio, done, total| {
+        emit_progress(progress, sid, OrgAnalysisStep::Duplicates, 45.0 + ratio * 25.0, done, total);
+    })?;
     let mut groups = Vec::new();
-    for ((name, size), mut paths) in dup_map {
-        if paths.len() < 2 { continue; }
-        // Copie conservée : la première qui ne part pas déjà en archive.
-        paths.sort_by(|a, b| is_obsolete.contains(a).cmp(&is_obsolete.contains(b)).then(a.cmp(b)));
-        // Même nom et même taille ne font qu'un soupçon : seul un contenu
-        // identique (SHA-256) fait un doublon, compté comme volume récupérable.
-        let mut by_hash: Vec<(String, Vec<String>)> = Vec::new();
-        let mut unverified: Vec<String> = Vec::new();
-        for p in paths {
-            let hash = if size <= HASH_MAX_BYTES { hash_file(&root.join(p.replace('/', std::path::MAIN_SEPARATOR_STR))) } else { None };
-            match hash {
-                Some(h) => match by_hash.iter_mut().find(|(known, _)| *known == h) {
-                    Some((_, same)) => same.push(p),
-                    None => by_hash.push((h, vec![p])),
-                },
-                None => unverified.push(p),
-            }
+    for (confirmed, members) in found.identical.into_iter().map(|g| (true, g)).chain(found.doubtful.into_iter().map(|(g, _)| (false, g))) {
+        let size = comparable[members[0]].size;
+        let mut paths: Vec<String> = members.iter().map(|&i| comparable[i].path.to_string()).collect();
+        // Copie conservée : de préférence ni ancienne, ni nommée « Copie de… ».
+        paths.sort_by_cached_key(|p| (is_obsolete.contains(p), duplicates::looks_like_copy(p), p.clone()));
+        let count = paths.len() as i64;
+        let wasted_bytes = (count - 1) * size;
+        if confirmed {
+            rot.duplicate_groups += 1;
+            rot.duplicate_files += count;
+            rot.duplicate_wasted_bytes += wasted_bytes;
         }
-        for (confirmed, paths) in by_hash.into_iter().map(|(_, p)| (true, p)).chain([(false, unverified)]) {
-            if paths.len() < 2 { continue; }
-            let count = paths.len() as i64;
-            let wasted_bytes = (count - 1) * size;
-            if confirmed {
-                rot.duplicate_groups += 1;
-                rot.duplicate_files += count;
-                rot.duplicate_wasted_bytes += wasted_bytes;
-            }
-            groups.push(DuplicateGroup { file_name: name.clone(), size_bytes: size, count, wasted_bytes, confirmed, paths });
-        }
+        let file_name = paths[0].rsplit('/').next().unwrap_or_default().to_string();
+        groups.push(DuplicateGroup { file_name, size_bytes: size, count, wasted_bytes, confirmed, paths });
     }
     rot.confirmed_duplicate_groups = rot.duplicate_groups;
     rot.confirmed_duplicate_wasted_bytes = rot.duplicate_wasted_bytes;
@@ -596,13 +590,13 @@ mod tests {
         let name = p.rsplit('/').next().unwrap_or(p).to_string();
         FileRow { relative_path: p.into(), name, size_bytes: size, modified_at: now - chrono::Duration::days(days_ago), sensitivity_level: sens.into() }
     }
-    fn run(rows: &[FileRow]) -> OrgDiagnosticReport { analyze_rows(1, r"C:\nonexistent_src", rows, DEFAULT_OBSOLETE_DAYS, Utc::now(), None).unwrap() }
+    fn run(rows: &[FileRow]) -> OrgDiagnosticReport { analyze_rows(1, r"C:\nonexistent_src", rows, DEFAULT_OBSOLETE_DAYS, Utc::now(), &AtomicBool::new(false), None).unwrap() }
     #[test] fn doublons_sans_double_comptage() {
         let dir = tempfile::tempdir().unwrap();
         for d in ["a", "b", "c", "d"] { std::fs::create_dir(dir.path().join(d)).unwrap(); std::fs::write(dir.path().join(d).join("doc.pdf"), [if d == "d" { 2u8 } else { 1u8 }; 100]).unwrap(); }
         // « d » a même nom et même taille, mais un autre contenu.
         let rows = vec![row("a/doc.pdf", 100, 2000, "internal"), row("b/doc.pdf", 100, 0, "internal"), row("c/doc.pdf", 100, 0, "internal"), row("d/doc.pdf", 100, 0, "internal"), row("vide.txt", 0, 0, "internal")];
-        let r = analyze_rows(1, dir.path().to_str().unwrap(), &rows, DEFAULT_OBSOLETE_DAYS, Utc::now(), None).unwrap();
+        let r = analyze_rows(1, dir.path().to_str().unwrap(), &rows, DEFAULT_OBSOLETE_DAYS, Utc::now(), &AtomicBool::new(false), None).unwrap();
         assert_eq!(r.rot.duplicate_groups, 1);
         assert_eq!(r.rot.duplicate_wasted_bytes, 200);
         assert_eq!(r.rot.obsolete_files, 1);
@@ -614,7 +608,7 @@ mod tests {
     }
     #[test] fn doublons_non_verifies_non_recuperables() {
         // Fichiers illisibles, ou trop gros pour être comparés.
-        for size in [100, HASH_MAX_BYTES + 1] {
+        for size in [100, crate::duplicates::FULL_READ_MAX + 1] {
             let r = run(&[row("a/x.bin", size, 0, "internal"), row("b/x.bin", size, 0, "internal")]);
             assert_eq!(r.rot.reclaimable_bytes, 0);
             assert_eq!(r.duplicate_groups.len(), 1);

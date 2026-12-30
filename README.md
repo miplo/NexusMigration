@@ -1,4 +1,4 @@
-# NexusMigration — v2.6.2
+# NexusMigration — v2.7.0
 
 **NexusMigration** (by SYNÍR Studio) is a Windows desktop application
 (Tauri v2 · Rust · React 19 · TypeScript) dedicated to **auditing SMB file
@@ -158,7 +158,8 @@ the Windows Credential Manager of the current account: if it is lost, the
 unreadable database is set aside and a new one is created. Exported CSV and PDF
 reports are **not** encrypted. The database holds tables `sessions`, `scanned_files`,
 `audit_issues`, `rename_rules`, `sharepoint_mappings`, `remediation_log`,
-`classification_rules`, `session_reports`, `prescan_reports`.
+`classification_rules`, `session_reports`, `prescan_reports`, `settings`,
+`decisions` (choices, owners and comments typed by users).
 
 ## License
 
@@ -167,6 +168,21 @@ reports are **not** encrypted. The database holds tables `sessions`, `scanned_fi
 ## Release notes
 
 French version, shown in the French interface: [NOTES-DE-VERSION.md](NOTES-DE-VERSION.md).
+
+### v2.7.0 — Decisions, renamed duplicates and unsuitable files
+
+- **Decision tracking:** record a choice, a destination, an owner and a comment for
+  one or several files of the plan. The application does not touch the files.
+- Decisions are kept when the same folder is analysed again, flagged for review if
+  the file changed, and included in CSV exports.
+- **Renamed duplicates** are recognised by content, whatever the file name. More
+  files are read, so the search may take longer; it can be stopped.
+- **Unsuitable files:** Access databases, Outlook archives, shortcuts, OneNote
+  notebooks and programs are reported with advice under "Compatibility" (formerly
+  "Names and paths"). The plan puts them in "Handle separately".
+- **Adjustable age threshold**, from 1 to 30 years, for diagnostic and plan.
+- **CSV export** of the "Sensitive data" page.
+- **Run again:** existing diagnostics and plans are removed. Analyses and rules are kept.
 
 ### v2.6.2 — Sensitive data better spotted
 

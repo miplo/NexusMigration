@@ -1,4 +1,4 @@
-import type { AuditIssue, OrgDiagnosticReport, PrescanResults, ProjectionSummary, ScannedFile, Session } from "../types/migration";
+import type { AuditIssue, DecisionProgress, OrgDiagnosticReport, PrescanResults, ProjectionAction, ProjectionSummary, ScannedFile, Session } from "../types/migration";
 
 export type View = "new" | "list" | "overview" | "structure" | "names" | "sensitive" | "diagnostic" | "target";
 /** Pages qui portent sur l'analyse sélectionnée. */
@@ -15,6 +15,7 @@ export interface AnalysisData {
   sensitive?: ScannedFile[];
   org?: OrgDiagnosticReport | null;
   projection?: ProjectionSummary | null;
+  progress?: DecisionProgress[];
 }
 
 export type TaskKind = "scan" | "prescan" | "org" | "projection";
@@ -34,3 +35,8 @@ export interface ViewProps {
   busy: boolean;
   task: Task | null;
 }
+
+/** Catégories du plan qui attendent une décision. */
+export const TO_DECIDE = ["arbitrate", "separate", "classify", "examine"] as const satisfies readonly ProjectionAction[];
+
+export const thresholdYears = (days: number) => Math.round(days / 365);

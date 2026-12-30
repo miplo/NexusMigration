@@ -1,5 +1,6 @@
 import type { TFunction } from "i18next";
 import type { OrgDiagnosticReport } from "../types/migration";
+import { thresholdYears } from "./analysis";
 import { formatBytes, formatDate, formatNumber } from "./format";
 
 /** Diagnostic lisible : chiffres et préconisations, sans contenu de fichier. */
@@ -15,7 +16,7 @@ export function diagnosticMarkdown(org: OrgDiagnosticReport, t: TFunction): stri
     "",
     line(t("diagnostic.useful"), `${formatBytes(org.useful_size_bytes)} / ${formatBytes(org.total_size_bytes)}`),
     line(t("diagnostic.duplicates"), formatBytes(org.rot.exclusive_duplicate_bytes)),
-    line(t("diagnostic.obsolete"), formatBytes(org.rot.obsolete_bytes)),
+    line(t("diagnostic.obsolete", { count: thresholdYears(org.obsolete_threshold_days) }), formatBytes(org.rot.obsolete_bytes)),
     line(t("diagnostic.trivial"), formatBytes(org.rot.trivial_bytes)),
     line(t("diagnostic.restricted"), formatNumber(org.restricted_files)),
     line(t("diagnostic.confidential"), formatNumber(org.confidential_files)),

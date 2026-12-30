@@ -1,17 +1,18 @@
 import { useTranslation } from "react-i18next";
 import { Badge, Button, DataTable, Empty, Figures, Loading, Meter, Panel, PathText, ShareBar } from "../components/ui";
+import ObsoleteYears from "../components/ObsoleteYears";
 import VolumeShare from "../components/VolumeShare";
-import type { ViewProps } from "../lib/analysis";
+import { thresholdYears, type ViewProps } from "../lib/analysis";
 import { formatBytes, formatDate, formatNumber } from "../lib/format";
 
 const PRIORITY_TONE = { high: "bad", medium: "warning", low: "neutral" } as const;
 
-export default function Diagnostic({ data, busy, task, onRun, onExport }: ViewProps & { onRun: () => void; onExport: () => void }) {
+export default function Diagnostic({ data, busy, task, years, onYears, onRun, onExport }: ViewProps & { years: number; onYears: (years: number) => void; onRun: () => void; onExport: () => void }) {
   const { t } = useTranslation();
   const { org } = data;
   if (org === undefined) return <Panel><Loading /></Panel>;
   if (org === null) {
-    return <Panel>{task?.kind === "org" ? <Loading /> : <Empty title={t("diagnostic.emptyTitle")} body={t("diagnostic.emptyBody")} action={<Button variant="primary" onClick={onRun} disabled={busy}>{t("diagnostic.run")}</Button>} />}</Panel>;
+    return <Panel>{task?.kind === "org" ? <Loading /> : <Empty title={t("diagnostic.emptyTitle")} body={t("diagnostic.emptyBody")} action={<><Button variant="primary" onClick={onRun} disabled={busy}>{t("diagnostic.run")}</Button><ObsoleteYears years={years} busy={busy} onChange={onYears} /></>} />}</Panel>;
   }
   const depth = org.depth_histogram;
   const depths = [
@@ -25,11 +26,12 @@ export default function Diagnostic({ data, busy, task, onRun, onExport }: ViewPr
     <div className="space-y-5">
       <Panel
         title={t("diagnostic.volume")}
-        help={t("help.rot")}
+        help={t("help.rot", { count: thresholdYears(org.obsolete_threshold_days) })}
         actions={<><Button icon="file" onClick={onExport}>{t("diagnostic.export")}</Button><Button icon="refresh" onClick={onRun} disabled={busy}>{t("diagnostic.rerun")}</Button></>}
       >
         <VolumeShare org={org} />
         <p className="mt-4 text-muted">{t("common.computedAt", { date: formatDate(org.generated_at) })}</p>
+        <ObsoleteYears years={years} used={thresholdYears(org.obsolete_threshold_days)} busy={busy} onChange={onYears} />
       </Panel>
 
       <Panel title={t("diagnostic.recommendations")}>

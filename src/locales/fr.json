@@ -17,7 +17,7 @@
     "list": "Toutes les analyses",
     "overview": "Synthèse",
     "structure": "Structure des dossiers",
-    "names": "Noms et chemins",
+    "names": "Compatibilité",
     "sensitive": "Données sensibles",
     "diagnostic": "Diagnostic",
     "target": "Architecture cible"
@@ -48,7 +48,14 @@
     "perPage": "Lignes par page",
     "previous": "Page précédente",
     "next": "Page suivante",
-    "pdfLimit": "{{shown}} premières lignes sur {{total}}. La liste complète est disponible dans l'application et, pour les noms et chemins, en export CSV."
+    "pdfLimit": "{{shown}} premières lignes sur {{total}}. La liste complète est dans l'application et ses exports CSV.",
+    "selected_one": "{{rows}} fichier coché",
+    "selected_other": "{{rows}} fichiers cochés",
+    "selected_zero": "Aucun fichier coché",
+    "selectAll": "Cocher les {{rows}} de la liste",
+    "selectNone": "Tout décocher",
+    "selectPage": "Cocher cette page",
+    "selectRow": "Cocher {{name}}"
   },
   "toast": {
     "saved": "Fichier enregistré.",
@@ -80,7 +87,8 @@
     "stop": "Arrêter",
     "stopping": "Arrêt en cours…",
     "scanDone": "Analyse de « {{name}} » terminée.",
-    "scanStopped": "Analyse de « {{name}} » arrêtée. Les éléments déjà lus sont conservés."
+    "scanStopped": "Analyse de « {{name}} » arrêtée. Les éléments déjà lus sont conservés.",
+    "stopped": "Opération arrêtée. Le résultat précédent est conservé."
   },
   "step": {
     "metrics": "Mesure des volumes",
@@ -100,7 +108,7 @@
   },
   "delete": {
     "title": "Supprimer cette analyse ?",
-    "body": "L'inventaire, les anomalies, le diagnostic et l'architecture calculés pour cette analyse seront effacés de l'application. Les fichiers analysés ne sont pas touchés.",
+    "body": "L'inventaire, les anomalies, le diagnostic et le plan de cette analyse seront effacés de l'application. Si c'est la dernière analyse de ce dossier, les décisions notées le seront aussi. Les fichiers analysés ne sont pas touchés.",
     "confirm": "Supprimer l'analyse"
   },
   "overview": {
@@ -113,9 +121,9 @@
     "structure_one": "{{folders}} dossier trop profond ou fourre-tout",
     "structure_other": "{{folders}} dossiers trop profonds ou fourre-tout",
     "structureClear": "Aucun dossier trop profond ni fourre-tout",
-    "names_one": "{{issues}} anomalie à corriger avant SharePoint",
-    "names_other": "{{issues}} anomalies à corriger avant SharePoint",
-    "namesClear": "Tous les noms sont acceptés par SharePoint",
+    "names_one": "{{issues}} point à vérifier avant SharePoint",
+    "names_other": "{{issues}} points à vérifier avant SharePoint",
+    "namesClear": "Noms et types de fichiers adaptés à SharePoint",
     "sensitive_one": "{{files}} fichier à protéger",
     "sensitive_other": "{{files}} fichiers à protéger",
     "sensitiveClear": "Aucun fichier sensible repéré",
@@ -127,7 +135,8 @@
     "target_one": "{{files}} fichier attend votre décision",
     "target_other": "{{files}} fichiers attendent votre décision",
     "targetClear_one": "Fichiers proposés dans {{count}} site",
-    "targetClear_other": "Fichiers proposés dans {{count}} sites"
+    "targetClear_other": "Fichiers proposés dans {{count}} sites",
+    "targetDecided": "Toutes les décisions sont prises"
   },
   "structure": {
     "root": "(dossier analysé)",
@@ -152,12 +161,12 @@
     "more_other": "et {{count}} autres"
   },
   "names": {
-    "intro": "SharePoint refuserait ou modifierait ces noms. Un nom accepté est proposé pour chacun ; à vous de renommer dans l'Explorateur si vous l'approuvez. Un dossier mal nommé est signalé une seule fois.",
+    "intro": "Noms que SharePoint refuserait ou modifierait, et types de fichiers qui n'y rendraient pas le même service. À vous de renommer ou de traiter ces fichiers. Un dossier mal nommé est signalé une seule fois.",
     "problem": "Problème",
     "allProblems": "Tous les problèmes",
-    "fix": "Nom proposé",
+    "fix": "Nom proposé ou conseil",
     "emptyTitle": "Aucune anomalie",
-    "emptyBody": "Tous les noms et chemins de cette analyse sont acceptés par SharePoint.",
+    "emptyBody": "Tous les noms, chemins et types de fichiers de cette analyse conviennent à SharePoint.",
     "length": "Chemin de {{path}} caractères, nom de {{name}}",
     "chars": "Refusés : {{list}}"
   },
@@ -182,7 +191,6 @@
     "volume": "Répartition du volume",
     "useful": "Récents",
     "duplicates": "Doublons",
-    "obsolete": "Anciens (plus de 5 ans)",
     "trivial": "Vides ou temporaires",
     "recommendations": "Conseils",
     "noRecommendation": "Aucun conseil particulier : l'arborescence est saine.",
@@ -206,7 +214,9 @@
     "restricted": "Restreints",
     "confidential": "Confidentiels",
     "catchall": "Dossiers fourre-tout",
-    "noCatchall": "Aucun dossier fourre-tout."
+    "noCatchall": "Aucun dossier fourre-tout.",
+    "obsolete_one": "Anciens (plus de {{count}} an)",
+    "obsolete_other": "Anciens (plus de {{count}} ans)"
   },
   "target": {
     "run": "Proposer un plan",
@@ -229,10 +239,11 @@
       "migrate": "Règle et mots-clés",
       "arbitrate": "Repéré par",
       "examine": "Dernière modification",
-      "duplicate": "Copie retenue"
+      "duplicate": "Copie retenue",
+      "separate": "Type et conseil"
     },
     "note": {
-      "unverified_large": "Doublon possible, non comparé : plus de 100 Mo",
+      "unverified_large": "Doublon possible : même taille, même début et même fin, mais plus de 100 Mo, donc non lu en entier",
       "unverified_unreadable": "Doublon possible, non comparé : fichier illisible"
     },
     "unverified_one": "{{files}} fichier pourrait être un doublon : son contenu n'a pas pu être comparé.",
@@ -280,16 +291,17 @@
     "failed": "PDF non créé : {{reason}}",
     "overview": "synthese",
     "structure": "structure",
-    "names": "noms",
+    "names": "compatibilite",
     "sensitive": "donnees-sensibles",
     "diagnostic": "diagnostic",
     "target": "architecture"
   },
   "help": {
-    "rot": "Un fichier est dit ancien s'il n'a pas changé depuis plus de 5 ans : il peut rester utile ou devoir être conservé. Un doublon n'est compté que si son contenu est identique. Chaque fichier n'est compté qu'une fois.",
     "sensitivity": "Restreint : numéro de sécurité sociale, santé, social, justice, mots de passe. Confidentiel : banque, pièces d'identité, paie et ressources humaines. Les autres fichiers n'ont déclenché aucun motif.",
     "depth": "Nombre de dossiers imbriqués au-dessus d'un fichier. Visez deux ou trois niveaux dans SharePoint.",
-    "catchall": "Dossiers au nom sans signification métier, comme « Divers », « Vrac » ou « Nouveau dossier »."
+    "catchall": "Dossiers au nom sans signification métier, comme « Divers », « Vrac » ou « Nouveau dossier ».",
+    "rot_one": "Un fichier est dit ancien s'il n'a pas changé depuis plus de {{count}} an : il peut rester utile ou devoir être conservé. Un doublon n'est compté que si son contenu est identique, quel que soit son nom. Chaque fichier n'est compté qu'une fois.",
+    "rot_other": "Un fichier est dit ancien s'il n'a pas changé depuis plus de {{count}} ans : il peut rester utile ou devoir être conservé. Un doublon n'est compté que si son contenu est identique, quel que soit son nom. Chaque fichier n'est compté qu'une fois."
   },
   "recovery_one": "{{count}} analyse a été interrompue lors de la dernière utilisation. Ce qui avait été lu est conservé.",
   "recovery_other": "{{count}} analyses ont été interrompues lors de la dernière utilisation. Ce qui avait été lu est conservé.",
@@ -313,7 +325,14 @@
     "trailing_dots": "Points finaux",
     "empty_file": "Fichier vide",
     "max_size_exceeded": "Taille maximale dépassée",
-    "invalid_extension": "Extension invalide"
+    "invalid_extension": "Extension invalide",
+    "type_database": "Base de données",
+    "type_mailbox": "Archive Outlook",
+    "type_shortcut": "Raccourci Windows",
+    "type_notebook": "Bloc-notes OneNote",
+    "type_program": "Programme ou script",
+    "type_disk_image": "Image disque",
+    "type_linked": "Fichier pouvant avoir des liens"
   },
   "severity": {
     "info": "Info",
@@ -370,11 +389,14 @@
     "classify": "À classer",
     "classifyHelp": "Aucune règle ne reconnaît ces fichiers. Ajoutez des mots-clés ou choisissez une destination.",
     "examine": "À examiner",
-    "examineHelp": "Sans modification depuis plus de 5 ans. Vérifiez s'il faut les conserver, les archiver ou les éliminer.",
     "duplicate": "Doublons",
-    "duplicateHelp": "Contenu identique à un autre fichier du plan.",
+    "duplicateHelp": "Contenu identique à un autre fichier du plan, même sous un autre nom.",
     "empty": "Vides ou temporaires",
-    "emptyHelp": "Fichiers sans contenu ou créés par un logiciel pour son propre usage."
+    "emptyHelp": "Fichiers sans contenu ou créés par un logiciel pour son propre usage.",
+    "examineHelp_one": "Sans modification depuis plus de {{count}} an. Vérifiez s'il faut les conserver, les archiver ou les éliminer.",
+    "examineHelp_other": "Sans modification depuis plus de {{count}} ans. Vérifiez s'il faut les conserver, les archiver ou les éliminer.",
+    "separate": "À traiter à part",
+    "separateHelp": "Bases de données, archives Outlook, raccourcis, programmes : SharePoint les accepte, mais une simple copie ne convient pas."
   },
   "crash": {
     "title": "L'affichage s'est arrêté",
@@ -400,5 +422,50 @@
     "identite": "Pièce d'identité",
     "banque": "Banque",
     "rh": "Ressources humaines"
+  },
+  "obsolete": {
+    "label": "Un fichier est ancien après",
+    "years_one": "{{count}} an",
+    "years_other": "{{count}} ans",
+    "outdated_one": "Ce calcul utilise {{count}} an : recalculez pour appliquer le nouveau seuil.",
+    "outdated_other": "Ce calcul utilise {{count}} ans : recalculez pour appliquer le nouveau seuil."
+  },
+  "decision": {
+    "title_one": "Décision pour {{files}} fichier",
+    "title_other": "Décision pour {{files}} fichiers",
+    "label": "Décision",
+    "decide": "Décider",
+    "edit": "Modifier la décision",
+    "record": "Noter une décision",
+    "clear": "Effacer la décision",
+    "migrate": "Migrer",
+    "migrateHelp": "vers un site SharePoint.",
+    "keep": "Laisser hors de SharePoint",
+    "keepHelp": "Le fichier reste où il est, ou dans un logiciel métier.",
+    "archive": "Archiver",
+    "archiveHelp": "À conserver sans usage courant.",
+    "delete": "À supprimer",
+    "deleteHelp": "Avec l'accord du service et, pour un organisme public, le visa des Archives départementales.",
+    "waiting": "En attente",
+    "waitingHelp": "Une réponse est nécessaire avant de trancher.",
+    "target": "Destination retenue",
+    "targetNeeded": "Le plan ne propose pas de site pour ces fichiers : indiquez-en un.",
+    "owner": "Responsable",
+    "comment": "Commentaire",
+    "note": "NexusMigration note votre décision et ne touche pas aux fichiers. Elle est conservée si vous relancez l'analyse de ce dossier.",
+    "outdated": "À revoir : fichier modifié depuis",
+    "all": "Toutes",
+    "open": "À décider",
+    "done": "Décidées",
+    "progress": "{{decided}} / {{total}} décidés"
+  },
+  "issueAdvice": {
+    "type_database": "Le travail à plusieurs n'y fonctionnerait pas. Laissez-la sur un serveur, ou remplacez-la par une liste ou une application.",
+    "type_mailbox": "Importez-la plutôt dans une boîte aux lettres.",
+    "type_shortcut": "Il pointera toujours vers l'ancien emplacement. Recréez un lien si besoin.",
+    "type_notebook": "Déplacez-le depuis OneNote : une copie de ses fichiers ne suffit pas.",
+    "type_program": "Gardez-le hors de SharePoint, sur un espace géré par l'informatique.",
+    "type_disk_image": "Gardez-la sur un espace de stockage : elle ne s'ouvre pas depuis SharePoint.",
+    "type_linked": "Il peut dépendre d'images ou de plans voisins. Vérifiez les liens après la migration."
   }
 }

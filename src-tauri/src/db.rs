@@ -191,6 +191,14 @@ pub enum AuditIssueType {
     EmptyFile,
     MaxSizeExceeded,
     InvalidExtension,
+    // Types de fichiers inadaptés (`file_types`).
+    TypeDatabase,
+    TypeMailbox,
+    TypeShortcut,
+    TypeNotebook,
+    TypeProgram,
+    TypeDiskImage,
+    TypeLinked,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -238,7 +246,7 @@ pub fn prepare(conn: &Connection) -> DbResult<()> {
 }
 
 /// Version des règles de calcul des rapports enregistrés.
-const REPORTS_VERSION: i64 = 3;
+const REPORTS_VERSION: i64 = 4;
 
 /// Mots-clés d'origine de la règle « RH & Paie ».
 const RH_KEYWORDS: &str = "rh;ressources humaines;paie;salaire;arret maladie;carriere;agent;recrutement";
@@ -273,9 +281,9 @@ fn discard_outdated_reports(conn: &Connection) -> DbResult<()> {
     Ok(())
 }
 
-/// Version des contrôles appliqués à une analyse : noms, et depuis la 3
-/// (v2.6.2) sensibilité.
-pub const AUDIT_VERSION: i64 = 3;
+/// Version des contrôles appliqués à une analyse : noms, sensibilité depuis la 3
+/// (v2.6.2), types de fichiers depuis la 4 (v2.7).
+pub const AUDIT_VERSION: i64 = 4;
 
 pub fn audit_version(conn: &Connection, session_id: i64) -> DbResult<i64> {
     Ok(conn.query_row("SELECT COALESCE(audit_version, 0) FROM sessions WHERE id = ?1", params![session_id], |r| r.get(0))?)
@@ -566,6 +574,24 @@ CREATE TABLE IF NOT EXISTS unreadable_items (
     reason TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_unreadable_session ON unreadable_items(session_id);
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+-- Décisions des utilisateurs, liées au dossier analysé et non à une analyse :
+-- elles se retrouvent après une nouvelle analyse du même dossier.
+CREATE TABLE IF NOT EXISTS decisions (
+    source_key TEXT NOT NULL,
+    relative_path TEXT NOT NULL,
+    choice TEXT NOT NULL,
+    target TEXT NOT NULL DEFAULT '',
+    owner TEXT NOT NULL DEFAULT '',
+    comment TEXT NOT NULL DEFAULT '',
+    decided_at TEXT NOT NULL,
+    file_size INTEGER NOT NULL,
+    file_modified_at TEXT NOT NULL,
+    PRIMARY KEY (source_key, relative_path)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS prescan_reports (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id INTEGER REFERENCES sessions(id) ON DELETE CASCADE,
@@ -728,7 +754,13 @@ pub fn delete_session(conn: &mut Connection, session_id: i64) -> DbResult<bool> 
         return Ok(false);
     }
     let tx = conn.transaction()?;
+    let key = source_key(&tx, session_id)?;
     delete_session_data(&tx, session_id)?;
+    // Les décisions partent avec la dernière analyse de leur dossier.
+    let others: Vec<String> = tx.prepare("SELECT source_path FROM sessions")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    if !others.iter().any(|path| normalized_source(path) == key) {
+        tx.execute("DELETE FROM decisions WHERE source_key = ?1", params![key])?;
+    }
     tx.commit()?;
     Ok(true)
 }
@@ -807,6 +839,12 @@ fn audit_status_as_str(s: AuditStatus) -> &'static str {
     }
 }
 
+impl AuditIssueType {
+    pub fn as_str(self) -> &'static str {
+        issue_type_as_str(self)
+    }
+}
+
 fn issue_type_as_str(t: AuditIssueType) -> &'static str {
     match t {
         AuditIssueType::PathTooLong => "path_too_long",
@@ -817,6 +855,13 @@ fn issue_type_as_str(t: AuditIssueType) -> &'static str {
         AuditIssueType::EmptyFile => "empty_file",
         AuditIssueType::MaxSizeExceeded => "max_size_exceeded",
         AuditIssueType::InvalidExtension => "invalid_extension",
+        AuditIssueType::TypeDatabase => "type_database",
+        AuditIssueType::TypeMailbox => "type_mailbox",
+        AuditIssueType::TypeShortcut => "type_shortcut",
+        AuditIssueType::TypeNotebook => "type_notebook",
+        AuditIssueType::TypeProgram => "type_program",
+        AuditIssueType::TypeDiskImage => "type_disk_image",
+        AuditIssueType::TypeLinked => "type_linked",
     }
 }
 
@@ -1173,6 +1218,7 @@ pub struct TargetMigrationRow {
     pub sensitivity_level: String,
     pub projection_reason: Option<String>,
     pub projection_note: Option<String>,
+    pub decision: Option<FileDecision>,
 }
 
 /// V1.2.4 — Persistance des rapports d'analyse par session.
@@ -1321,32 +1367,162 @@ pub fn list_session_dirs(conn: &Connection, session_id: i64) -> DbResult<Vec<(St
     Ok(dirs)
 }
 
-/// Plan proposé pour les fichiers d'une analyse, triés par chemin. `action`
-/// limite la lecture à une catégorie.
+/// Fichiers du plan, tous ou d'une seule catégorie, avec leur décision.
 pub fn get_target_migration_rows(conn: &Connection, session_id: i64, action: Option<&str>) -> DbResult<Vec<TargetMigrationRow>> {
-    let mut stmt = conn.prepare(
-        "SELECT relative_path, size_bytes, projected_site, projected_library, projected_path, projection_action,
-                sensitivity_level, projection_reason, projection_note
-         FROM scanned_files
-         WHERE session_id = ?1 AND attributes <> 16 AND (?2 IS NULL OR projection_action = ?2)
-         ORDER BY relative_path",
-    )?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT sf.relative_path, sf.size_bytes, sf.projected_site, sf.projected_library, sf.projected_path,
+                sf.projection_action, sf.sensitivity_level, sf.projection_reason, sf.projection_note, {DECISION_COLUMNS}
+         FROM scanned_files sf {DECISION_JOIN}
+         WHERE sf.session_id = ?1 AND sf.attributes <> 16 AND (?3 IS NULL OR sf.projection_action = ?3)
+         ORDER BY sf.relative_path"
+    ))?;
     let rows = stmt
-        .query_map(params![session_id, action], |row| {
+        .query_map(params![session_id, source_key(conn, session_id)?, action], |r| {
             Ok(TargetMigrationRow {
-                relative_path: row.get(0)?,
-                size_bytes: row.get(1)?,
-                projected_site: row.get(2)?,
-                projected_library: row.get(3)?,
-                projected_path: row.get(4)?,
-                projection_action: row.get(5)?,
-                sensitivity_level: row.get(6)?,
-                projection_reason: row.get(7)?,
-                projection_note: row.get(8)?,
+                relative_path: r.get(0)?,
+                size_bytes: r.get(1)?,
+                projected_site: r.get(2)?,
+                projected_library: r.get(3)?,
+                projected_path: r.get(4)?,
+                projection_action: r.get(5)?,
+                sensitivity_level: r.get(6)?,
+                projection_reason: r.get(7)?,
+                projection_note: r.get(8)?,
+                decision: read_decision(r, 9)?,
             })
         })?
         .collect::<Result<_, _>>()?;
     Ok(rows)
+}
+
+/// Ce qu'une personne a décidé pour un fichier. L'application le note et ne
+/// l'applique jamais.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDecision {
+    pub choice: String,
+    /// Site ou emplacement retenu.
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub owner: String,
+    #[serde(default)]
+    pub comment: String,
+    #[serde(default)]
+    pub decided_at: String,
+    /// Le fichier a changé depuis : la décision est à revoir.
+    #[serde(default)]
+    pub outdated: bool,
+}
+
+pub const DECISION_CHOICES: [&str; 5] = ["migrate", "keep", "archive", "delete", "waiting"];
+
+const DECISION_COLUMNS: &str = "d.choice, d.target, d.owner, d.comment, d.decided_at, d.file_size <> sf.size_bytes OR d.file_modified_at <> sf.modified_at";
+/// Le paramètre 2 est la clé du dossier analysé.
+const DECISION_JOIN: &str = "LEFT JOIN decisions d ON d.source_key = ?2 AND d.relative_path = sf.relative_path";
+
+fn read_decision(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Option<FileDecision>> {
+    let Some(choice) = r.get::<_, Option<String>>(at)? else { return Ok(None) };
+    Ok(Some(FileDecision {
+        choice,
+        target: r.get(at + 1)?,
+        owner: r.get(at + 2)?,
+        comment: r.get(at + 3)?,
+        decided_at: r.get(at + 4)?,
+        outdated: r.get(at + 5)?,
+    }))
+}
+
+/// `C:\\Partage\\`, `c:/partage` : un même dossier, une même clé.
+fn normalized_source(path: &str) -> String {
+    path.trim().replace('/', "\\").trim_end_matches('\\').to_lowercase()
+}
+
+fn source_key(conn: &Connection, session_id: i64) -> DbResult<String> {
+    let path: String = conn.query_row("SELECT source_path FROM sessions WHERE id = ?1", params![session_id], |r| r.get(0))?;
+    Ok(normalized_source(&path))
+}
+
+/// Note la même décision pour plusieurs fichiers, ou l'efface (`None`).
+pub fn save_decisions(conn: &Connection, session_id: i64, paths: &[String], decision: Option<&FileDecision>) -> DbResult<()> {
+    let key = source_key(conn, session_id)?;
+    let now = Utc::now().to_rfc3339();
+    let tx = conn.unchecked_transaction()?;
+    for path in paths {
+        match decision {
+            None => tx.execute("DELETE FROM decisions WHERE source_key = ?1 AND relative_path = ?2", params![key, path])?,
+            Some(d) => tx.execute(
+                "INSERT OR REPLACE INTO decisions (source_key, relative_path, choice, target, owner, comment, decided_at, file_size, file_modified_at)
+                 SELECT ?1, relative_path, ?3, ?4, ?5, ?6, ?7, size_bytes, modified_at FROM scanned_files WHERE session_id = ?8 AND relative_path = ?2",
+                params![key, path, d.choice, d.target, d.owner, d.comment, now, session_id],
+            )?,
+        };
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Avancement des décisions pour une catégorie du plan.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DecisionProgress {
+    pub action: String,
+    pub files: i64,
+    pub decided: i64,
+}
+
+/// Une décision « en attente » ou à revoir ne compte pas comme prise.
+pub fn decision_progress(conn: &Connection, session_id: i64) -> DbResult<Vec<DecisionProgress>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT sf.projection_action, count(*),
+                count(*) FILTER (WHERE d.choice <> 'waiting' AND d.file_size = sf.size_bytes AND d.file_modified_at = sf.modified_at)
+         FROM scanned_files sf {DECISION_JOIN}
+         WHERE sf.session_id = ?1 AND sf.attributes <> 16 AND sf.projection_action IS NOT NULL
+         GROUP BY sf.projection_action"
+    ))?;
+    let rows = stmt
+        .query_map(params![session_id, source_key(conn, session_id)?], |r| Ok(DecisionProgress { action: r.get(0)?, files: r.get(1)?, decided: r.get(2)? }))?
+        .collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
+/// Fichier sensible, pour l'export.
+pub struct SensitiveRow {
+    pub relative_path: String,
+    pub level: String,
+    pub reasons: Option<String>,
+    pub size_bytes: i64,
+    pub modified_at: String,
+    pub decision: Option<FileDecision>,
+}
+
+pub fn list_sensitive_rows(conn: &Connection, session_id: i64) -> DbResult<Vec<SensitiveRow>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT sf.relative_path, sf.sensitivity_level, sf.sensitivity_reasons, sf.size_bytes, sf.modified_at, {DECISION_COLUMNS}
+         FROM scanned_files sf {DECISION_JOIN}
+         WHERE sf.session_id = ?1 AND sf.sensitivity_level IN ('confidential', 'restricted') AND sf.attributes <> 16
+         ORDER BY sf.sensitivity_level DESC, sf.relative_path"
+    ))?;
+    let rows = stmt
+        .query_map(params![session_id, source_key(conn, session_id)?], |r| {
+            Ok(SensitiveRow { relative_path: r.get(0)?, level: r.get(1)?, reasons: r.get(2)?, size_bytes: r.get(3)?, modified_at: r.get(4)?, decision: read_decision(r, 5)? })
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
+/// Années sans modification au-delà desquelles un fichier est dit ancien.
+pub const DEFAULT_OBSOLETE_YEARS: i64 = 5;
+
+pub fn obsolete_years(conn: &Connection) -> DbResult<i64> {
+    match conn.query_row("SELECT value FROM settings WHERE key = 'obsolete_years'", [], |r| r.get::<_, String>(0)) {
+        Ok(value) => Ok(value.parse().unwrap_or(DEFAULT_OBSOLETE_YEARS)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(DEFAULT_OBSOLETE_YEARS),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn set_obsolete_years(conn: &Connection, years: i64) -> DbResult<()> {
+    conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('obsolete_years', ?1)", params![years.to_string()])?;
+    Ok(())
 }
 
 // API Lot 2 (règles de renommage) : insertion consommée par l'écran de config ultérieur.
@@ -1409,6 +1585,13 @@ fn parse_issue_type(s: &str) -> DbResult<AuditIssueType> {
         "empty_file" => AuditIssueType::EmptyFile,
         "max_size_exceeded" => AuditIssueType::MaxSizeExceeded,
         "invalid_extension" => AuditIssueType::InvalidExtension,
+        "type_database" => AuditIssueType::TypeDatabase,
+        "type_mailbox" => AuditIssueType::TypeMailbox,
+        "type_shortcut" => AuditIssueType::TypeShortcut,
+        "type_notebook" => AuditIssueType::TypeNotebook,
+        "type_program" => AuditIssueType::TypeProgram,
+        "type_disk_image" => AuditIssueType::TypeDiskImage,
+        "type_linked" => AuditIssueType::TypeLinked,
         _ => return Err(DbError::Migration(format!("Invalid issue type: {}", s))),
     })
 }
@@ -1631,6 +1814,52 @@ mod tests {
         // Un second démarrage ne change plus rien.
         assert!(recover_interrupted_sessions(&mut conn).unwrap().is_empty());
         assert_eq!(status(&conn, running).unwrap().0, SessionStatus::Interrupted);
+    }
+
+    #[test]
+    fn decisions_liees_au_dossier() {
+        let mut conn = init_db(":memory:").unwrap();
+        let session = |conn: &Connection, source: &str, size: i64| {
+            let id = create_session(conn, "s", source).unwrap();
+            for path in ["a.pdf", "b.pdf"] {
+                conn.execute(
+                    "INSERT INTO scanned_files (session_id, relative_path, name, size_bytes, created_at, modified_at, attributes, projection_action)
+                     VALUES (?1, ?2, ?2, ?3, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 0, 'arbitrate')",
+                    params![id, path, size],
+                )
+                .unwrap();
+            }
+            id
+        };
+        let decision = |conn: &Connection, id: i64| get_target_migration_rows(conn, id, Some("arbitrate")).unwrap()[0].decision.clone();
+        let decided = |conn: &Connection, id: i64| decision_progress(conn, id).unwrap()[0].decided;
+        let wanted = FileDecision { choice: "keep".into(), target: String::new(), owner: "Service social".into(), comment: "Dossier actif".into(), decided_at: String::new(), outdated: false };
+
+        let first = session(&conn, r"C:\Partage", 10);
+        save_decisions(&conn, first, &["a.pdf".into(), "absent.pdf".into()], Some(&wanted)).unwrap();
+        let seen = decision(&conn, first).unwrap();
+        assert_eq!((seen.choice.as_str(), seen.owner.as_str(), seen.outdated, decided(&conn, first)), ("keep", "Service social", false, 1));
+
+        // Retrouvée dans une nouvelle analyse, sans se mélanger à un autre dossier.
+        let again = session(&conn, "c:/partage/", 10);
+        let other = session(&conn, r"C:\Autre", 10);
+        assert_eq!((decided(&conn, again), decided(&conn, other)), (1, 0));
+        // Fichier modifié depuis : à revoir.
+        let changed = session(&conn, r"C:\Partage", 11);
+        assert!(decision(&conn, changed).unwrap().outdated);
+        assert_eq!(decided(&conn, changed), 0);
+        // « En attente » n'est pas une décision prise.
+        save_decisions(&conn, again, &["a.pdf".into()], Some(&FileDecision { choice: "waiting".into(), ..wanted })).unwrap();
+        assert_eq!(decided(&conn, again), 0);
+
+        // Gardées tant qu'il reste une analyse du dossier.
+        let count = |conn: &Connection| conn.query_row("SELECT count(*) FROM decisions", [], |r| r.get::<_, i64>(0)).unwrap();
+        delete_session(&mut conn, first).unwrap();
+        delete_session(&mut conn, again).unwrap();
+        assert_eq!(count(&conn), 1);
+        delete_session(&mut conn, changed).unwrap();
+        assert_eq!(count(&conn), 0);
+        save_decisions(&conn, other, &["a.pdf".into()], None).unwrap();
     }
 
     #[test]

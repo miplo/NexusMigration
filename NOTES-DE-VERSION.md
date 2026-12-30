@@ -2,6 +2,16 @@
 
 ## Notes de version
 
+### v2.7.0 — Décisions, doublons renommés et fichiers inadaptés
+
+- **Suivi des décisions :** pour chaque fichier du plan, ou plusieurs à la fois, notez un choix, une destination, un responsable et un commentaire. L'application ne touche pas aux fichiers.
+- Les décisions sont conservées si vous relancez l'analyse du même dossier, et signalées à revoir si le fichier a changé. Elles figurent dans les exports CSV.
+- **Doublons renommés :** « rapport - Copie » ou « rapport (2) » sont reconnus par leur contenu, quel que soit leur nom. La recherche relit plus de fichiers et peut donc durer plus longtemps ; elle peut être arrêtée.
+- **Fichiers inadaptés :** bases Access, archives Outlook, raccourcis, blocs-notes OneNote et programmes sont signalés avec un conseil, dans « Compatibilité » (ancienne page « Noms et chemins »). Le plan les place dans « À traiter à part ».
+- **Seuil d'ancienneté réglable**, de 1 à 30 ans, pour le diagnostic et le plan.
+- **Export CSV** de la page « Données sensibles ».
+- **À refaire :** les diagnostics et les plans déjà calculés sont retirés. Les analyses et les règles sont conservées.
+
 ### v2.6.2 — Données sensibles mieux repérées
 
 - Les dossiers sociaux et de santé (MDPH, APA, RSA, ordonnances…) vont désormais dans « À arbitrer », sans destination.

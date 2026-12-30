@@ -17,7 +17,7 @@ import { ANALYSIS_VIEWS, type AnalysisData, type Task, type View } from "./lib/a
 import { diagnosticMarkdown } from "./lib/export";
 import { errorText, folderName, formatDate, formatNumber } from "./lib/format";
 import { exportNodesToLandscapePdf } from "./utils/pdfReport";
-import type { AuditIssue, ClassificationRule, LatestPrescan, OrgAnalysisProgressPayload, OrgDiagnosticReport, PrescanResults, ProjectionProgressPayload, ProjectionSummary, RecoveryInfo, ScannedFile, ScanProgressPayload, Session } from "./types/migration";
+import type { AuditIssue, ClassificationRule, DecisionProgress, LatestPrescan, OrgAnalysisProgressPayload, OrgDiagnosticReport, PrescanResults, ProjectionProgressPayload, ProjectionSummary, RecoveryInfo, ScannedFile, ScanProgressPayload, Session } from "./types/migration";
 import Analyses from "./views/Analyses";
 import Diagnostic from "./views/Diagnostic";
 import Names from "./views/Names";
@@ -51,6 +51,7 @@ function App() {
   const [notes, setNotes] = useState<string | null>(null);
   const [pdfMode, setPdfMode] = useState(false);
   const [version, setVersion] = useState("");
+  const [years, setYears] = useState(5);
   const [update, setUpdate] = useState<Update | null>(null);
   const [updateState, setUpdateState] = useState<"idle" | "checking" | "installing">("idle");
   const [updatePercent, setUpdatePercent] = useState<number | null>(null);
@@ -104,6 +105,7 @@ function App() {
     void read<ScannedFile[]>("list_sensitive_files", (sensitive) => ({ sensitive }), {});
     void read<OrgDiagnosticReport | null>("get_org_report", (org) => ({ org }), { org: null });
     void read<ProjectionSummary | null>("get_projection_summary", (projection) => ({ projection }), { projection: null });
+    void read<DecisionProgress[]>("get_decision_progress", (progress) => ({ progress }), {});
   }, [fail]);
 
   const patchCurrent = (id: number, values: Partial<AnalysisData>) => setData((d) => (d && d.sessionId === id ? { ...d, ...values } : d));
@@ -137,6 +139,7 @@ function App() {
       })
       .catch((e) => { setSessions([]); fail(e); });
     invoke<LatestPrescan | null>("get_latest_prescan").then(setPrescan).catch(() => undefined);
+    invoke<number>("get_obsolete_years").then(setYears).catch(() => undefined);
     invoke<RecoveryInfo>("get_recovery_info")
       .then((info) => { if (info.recovered_count > 0) notify("info", t("recovery", { count: info.recovered_count })); })
       .catch(() => undefined);
@@ -173,7 +176,8 @@ function App() {
     try {
       await work();
     } catch (e) {
-      fail(e);
+      if (errorText(e) === "operation_stopped") notify("info", t("task.stopped"));
+      else fail(e);
     } finally {
       setTask(null);
     }
@@ -222,7 +226,23 @@ function App() {
     setView("target");
     void run({ kind: "projection", folder: source_path }, async () => {
       patchCurrent(id, { projection: await invoke<ProjectionSummary>("run_target_projection", { sessionId: String(id) }) });
+      await refreshDecisions(id);
     });
+  };
+  const refreshDecisions = async (id: number) => {
+    try {
+      patchCurrent(id, { progress: await invoke<DecisionProgress[]>("get_decision_progress", { sessionId: String(id) }) });
+    } catch (e) {
+      fail(e);
+    }
+  };
+  const changeYears = async (value: number) => {
+    try {
+      await invoke("set_obsolete_years", { years: value });
+      setYears(value);
+    } catch (e) {
+      fail(e);
+    }
   };
 
   const stopTask = () => {
@@ -395,9 +415,7 @@ function App() {
                   <div className={`h-full rounded-full bg-manila ${task.percent === undefined ? "w-1/3 animate-pulse" : "transition-[width]"}`} style={task.percent === undefined ? undefined : { width: `${task.percent}%` }} />
                 </div>
                 {task.step ? <p className="mt-1.5 text-xs text-white/80">{t(`step.${task.step}`)}</p> : task.scan ? <p className="mt-1.5 text-xs text-white/80">{t("common.files", { count: task.scan.files, files: formatNumber(task.scan.files) })}</p> : null}
-                {task.kind === "scan" || task.kind === "prescan" ? (
-                  <button type="button" onClick={stopTask} disabled={stopping} className="mt-2 w-full rounded border border-white/40 py-1 text-sm font-medium hover:bg-binder disabled:opacity-60">{stopping ? t("task.stopping") : t("task.stop")}</button>
-                ) : null}
+                <button type="button" onClick={stopTask} disabled={stopping} className="mt-2 w-full rounded border border-white/40 py-1 text-sm font-medium hover:bg-binder disabled:opacity-60">{stopping ? t("task.stopping") : t("task.stop")}</button>
               </div>
             ) : null}
             <button type="button" onClick={() => void searchUpdate(false)} disabled={updateState !== "idle"} className="flex w-full items-center gap-3 rounded-md px-3 py-1.5 text-left text-white/85 hover:bg-binder-soft hover:text-white disabled:opacity-60"><Icon name="refresh" />{updateState === "checking" ? t("update.checking") : t("update.check")}</button>
@@ -435,12 +453,12 @@ function App() {
               {sessions === null ? <Loading /> : null}
               {shown === "new" ? <NewAnalysis path={path} onPathChange={setPath} onBrowse={() => void browse()} onScan={startScan} onPrescan={startPrescan} task={task} prescan={prescan} /> : null}
               {shown === "list" && sessions ? <Analyses sessions={sessions} selectedId={selectedId} busy={busy} onOpen={(id) => { if (id !== selectedId) select(id); setView("overview"); }} onDelete={setToDelete} onNew={() => setView("new")} /> : null}
-              {props && shown === "overview" ? <Overview {...props} onOpen={setView} onDiagnose={startDiagnostic} onProject={startProjection} onRescan={() => { setView("new"); startScan(props.session.source_path); }} /> : null}
+              {props && shown === "overview" ? <Overview {...props} years={years} onOpen={setView} onDiagnose={startDiagnostic} onProject={startProjection} onRescan={() => { setView("new"); startScan(props.session.source_path); }} /> : null}
               {props && shown === "structure" ? <Structure {...props} /> : null}
-              {props && shown === "names" ? <Names {...props} onExport={exportCsv("export_audit_csv", "noms-et-chemins")} /> : null}
-              {props && shown === "sensitive" ? <Sensitive {...props} /> : null}
-              {props && shown === "diagnostic" ? <Diagnostic {...props} onRun={startDiagnostic} onExport={exportDiagnostic} /> : null}
-              {props && shown === "target" ? <Target {...props} onRun={startProjection} onExport={exportCsv("export_target_migration_csv", "plan-de-migration")} onEditRules={openRules} /> : null}
+              {props && shown === "names" ? <Names {...props} onExport={exportCsv("export_audit_csv", "compatibilite")} /> : null}
+              {props && shown === "sensitive" ? <Sensitive {...props} onExport={exportCsv("export_sensitive_csv", "donnees-sensibles")} /> : null}
+              {props && shown === "diagnostic" ? <Diagnostic {...props} years={years} onYears={(value) => void changeYears(value)} onRun={startDiagnostic} onExport={exportDiagnostic} /> : null}
+              {props && shown === "target" ? <Target {...props} years={years} onYears={(value) => void changeYears(value)} onDecided={() => void refreshDecisions(props.session.id)} onRun={startProjection} onExport={exportCsv("export_target_migration_csv", "plan-de-migration")} onEditRules={openRules} /> : null}
             </div>
           </main>
         </div>

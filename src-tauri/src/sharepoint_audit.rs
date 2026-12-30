@@ -54,7 +54,7 @@ pub fn describe(issue_type: &str, relative_path: &str) -> String {
         "trailing_dots" => "Point à la fin du nom".to_string(),
         "empty_file" => "Fichier vide".to_string(),
         "max_size_exceeded" => "Fichier de plus de 250 Go".to_string(),
-        other => other.to_string(),
+        other => crate::file_types::describe(other).unwrap_or(other).to_string(),
     }
 }
 

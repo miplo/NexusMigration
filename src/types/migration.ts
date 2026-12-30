@@ -105,7 +105,11 @@ export type AuditIssueType =
   | "trailing_dots"
   | "empty_file"
   | "max_size_exceeded"
-  | "invalid_extension";
+  | "invalid_extension"
+  | UnsuitableType;
+
+/** Types de fichiers inadaptés à SharePoint (Rust `file_types`). */
+export type UnsuitableType = "type_database" | "type_mailbox" | "type_shortcut" | "type_notebook" | "type_program" | "type_disk_image" | "type_linked";
 
 /** `IssueSeverity` (Rust) — `#[serde(rename_all = "snake_case")]`. */
 export type IssueSeverity = "info" | "warning" | "error" | "critical";
@@ -261,7 +265,7 @@ export interface ClassificationRule {
 }
 
 /** Proposition du plan pour un fichier (Rust `projector::ProjectionAction`). */
-export type ProjectionAction = "migrate" | "arbitrate" | "classify" | "examine" | "duplicate" | "empty";
+export type ProjectionAction = "migrate" | "arbitrate" | "separate" | "classify" | "examine" | "duplicate" | "empty";
 
 export interface Tally {
   files: number;
@@ -283,6 +287,7 @@ export interface ProjectionSummary extends Record<ProjectionAction, Tally> {
   generated_at: string;
   sites: ProjectionSiteSummary[];
   unverified_duplicates: number;
+  obsolete_threshold_days: number;
 }
 
 /** Fichier du plan (Rust `db::TargetMigrationRow`). */
@@ -297,6 +302,28 @@ export interface PlanFile {
   /** Règle, catégories repérées, date ou copie retenue, selon la proposition. */
   projection_reason: string | null;
   projection_note: "unverified_large" | "unverified_unreadable" | null;
+  decision: FileDecision | null;
+}
+
+export const DECISION_CHOICES = ["migrate", "keep", "archive", "delete", "waiting"] as const;
+export type DecisionChoice = (typeof DECISION_CHOICES)[number];
+
+/** Ce qu'une personne a décidé pour un fichier (Rust `db::FileDecision`). */
+export interface FileDecision {
+  choice: DecisionChoice;
+  target: string;
+  owner: string;
+  comment: string;
+  decided_at: string;
+  /** Le fichier a changé depuis : à revoir. */
+  outdated: boolean;
+}
+
+/** Avancement des décisions d'une catégorie (Rust `db::DecisionProgress`). */
+export interface DecisionProgress {
+  action: ProjectionAction;
+  files: number;
+  decided: number;
 }
 
 /** Élément que l'analyse n'a pas pu lire (Rust `db::UnreadableItem`). */

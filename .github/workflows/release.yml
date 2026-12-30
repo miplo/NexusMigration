@@ -63,16 +63,15 @@ jobs:
           tagName: v__VERSION__
           releaseName: "NexusMigration v__VERSION__"
           releaseBody: |
-            Repère mieux les données sensibles et n'efface plus une analyse interrompue.
+            Suivi des décisions, doublons renommés et fichiers inadaptés à SharePoint.
 
-            - Les dossiers sociaux et de santé (MDPH, APA, RSA, ordonnances…) vont dans « À arbitrer », sans destination.
-            - Les RIB, pièces d'identité et fichiers de mots de passe sont signalés.
-            - Moins de fausses alertes sur les marchés publics et l'urbanisme.
-            - Une analyse interrompue garde ce qui a été lu ; une seconde ouverture ne l'efface plus.
-            - Un message s'affiche si la base ne peut pas être ouverte.
-            - Motifs en toutes lettres et notes de version en français.
+            - Notez pour chaque fichier un choix, une destination, un responsable et un commentaire. Rien n'est exécuté sur les fichiers.
+            - Les copies renommées sont reconnues par leur contenu.
+            - Bases Access, archives Outlook, raccourcis et programmes sont signalés et placés dans « À traiter à part ».
+            - Le seuil d'ancienneté se règle de 1 à 30 ans.
+            - La liste des données sensibles s'exporte en CSV.
 
-            **Relancez le diagnostic et le plan de vos analyses : ceux des anciennes règles sont retirés.**
+            **Relancez le diagnostic et le plan de vos analyses : les anciens résultats sont retirés.**
 
             Depuis la v2.0.0, lancez l'installateur `.exe` ci-dessous par-dessus la version installée, sans désinstaller. Depuis la v2.1.1, la mise à jour est automatique.
           releaseDraft: false

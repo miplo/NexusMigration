@@ -138,8 +138,15 @@ export interface Column<T> {
 
 const PAGE_SIZES = [25, 50, 100, 250];
 
+/** Lignes cochées, désignées par leur clé, et actions qui s'y appliquent. */
+export interface Selection {
+  keys: Set<string | number>;
+  onChange: (keys: Set<string | number>) => void;
+  actions: ReactNode;
+}
+
 /** Tableau paginé, avec recherche facultative sur `searchText`. */
-export function DataTable<T>({ rows, columns, rowKey, searchText, toolbar, empty, onRowClick, rowClass }: {
+export function DataTable<T>({ rows, columns, rowKey, searchText, toolbar, empty, onRowClick, rowClass, selection }: {
   rows: T[];
   columns: Column<T>[];
   rowKey: (row: T, index: number) => string | number;
@@ -148,6 +155,7 @@ export function DataTable<T>({ rows, columns, rowKey, searchText, toolbar, empty
   empty: string;
   onRowClick?: (row: T) => void;
   rowClass?: (row: T) => string;
+  selection?: Selection;
 }) {
   const { t } = useTranslation();
   const pdf = useContext(PdfModeContext);
@@ -169,6 +177,15 @@ export function DataTable<T>({ rows, columns, rowKey, searchText, toolbar, empty
   const current = Math.min(page, pageCount);
   const start = pdf ? 0 : (current - 1) * size;
   const visible = found.slice(start, pdf ? PDF_ROWS : start + size);
+  const select = pdf ? undefined : selection;
+  const visibleKeys = visible.map((r, i) => rowKey(r, start + i));
+  const allVisible = select !== undefined && visibleKeys.length > 0 && visibleKeys.every((k) => select.keys.has(k));
+  const check = (keys: (string | number)[], on: boolean) => {
+    if (!select) return;
+    const next = new Set(select.keys);
+    keys.forEach((k) => (on ? next.add(k) : next.delete(k)));
+    select.onChange(next);
+  };
   const cell = (c: Column<T>) => `px-3 py-2 align-top ${c.numeric ? "text-right" : "text-left"} ${c.className ?? ""}`;
 
   return (
@@ -183,10 +200,19 @@ export function DataTable<T>({ rows, columns, rowKey, searchText, toolbar, empty
         <p className="py-4 text-muted">{rows.length === 0 ? empty : t("table.noMatch")}</p>
       ) : (
         <>
+          {select ? (
+            <div className="mb-2 flex min-h-9 flex-wrap items-center gap-3 rounded-md bg-surface px-3 py-1.5" role="status">
+              <span className="font-medium">{t("table.selected", { count: select.keys.size, rows: formatNumber(select.keys.size) })}</span>
+              {select.actions}
+              {select.keys.size < found.length ? <Button variant="ghost" onClick={() => select.onChange(new Set(found.map((r, i) => rowKey(r, i))))}>{t("table.selectAll", { rows: formatNumber(found.length) })}</Button> : null}
+              {select.keys.size > 0 ? <Button variant="ghost" onClick={() => select.onChange(new Set())}>{t("table.selectNone")}</Button> : null}
+            </div>
+          ) : null}
           <div className="overflow-x-auto">
             <table className="w-full border-collapse text-sm">
               <thead>
                 <tr className="border-b border-line text-muted">
+                  {select ? <th className="w-8 px-3 py-2 text-left align-top"><input type="checkbox" checked={allVisible} onChange={(e) => check(visibleKeys, e.currentTarget.checked)} aria-label={t("table.selectPage")} title={t("table.selectPage")} /></th> : null}
                   {columns.map((c) => (
                     <th key={c.key} className={`${cell(c)} font-medium`}>{c.label}</th>
                   ))}
@@ -195,6 +221,7 @@ export function DataTable<T>({ rows, columns, rowKey, searchText, toolbar, empty
               <tbody>
                 {visible.map((row, i) => (
                   <tr key={rowKey(row, start + i)} onClick={onRowClick ? () => onRowClick(row) : undefined} className={`border-b border-line/60 ${onRowClick ? "cursor-pointer hover:bg-surface" : ""} ${rowClass?.(row) ?? ""}`}>
+                    {select ? <td className="px-3 py-2 align-top"><input type="checkbox" checked={select.keys.has(visibleKeys[i])} onChange={(e) => check([visibleKeys[i]], e.currentTarget.checked)} aria-label={t("table.selectRow", { name: String(visibleKeys[i]) })} /></td> : null}
                     {columns.map((c) => (
                       <td key={c.key} className={cell(c)}>{c.render(row)}</td>
                     ))}

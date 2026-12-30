@@ -4,7 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import Icon from "../components/Icon";
 import { Button, DataTable, Empty, Figures, Loading, Modal, Panel, PathText, StatusBadge } from "../components/ui";
 import VolumeShare from "../components/VolumeShare";
-import type { View, ViewProps } from "../lib/analysis";
+import { thresholdYears, TO_DECIDE, type View, type ViewProps } from "../lib/analysis";
 import { errorText, formatBytes, formatDate, formatNumber } from "../lib/format";
 import type { UnreadableItem } from "../types/migration";
 
@@ -63,12 +63,14 @@ function PartialNotice({ status, busy, onRescan }: { status: "interrupted" | "ca
   );
 }
 
-export default function Overview({ session, data, busy, onOpen, onDiagnose, onProject, onRescan }: ViewProps & { onOpen: (view: View) => void; onDiagnose: () => void; onProject: () => void; onRescan: () => void }) {
+export default function Overview({ session, data, busy, years, onOpen, onDiagnose, onProject, onRescan }: ViewProps & { years: number; onOpen: (view: View) => void; onDiagnose: () => void; onProject: () => void; onRescan: () => void }) {
   const { t } = useTranslation();
   const { structure, issues, sensitive, org, projection } = data;
   const folders = structure ? structure.deep_trees.length + structure.fourre_tout_folders.length : 0;
   // Ce que le plan laisse volontairement à l'utilisateur.
-  const pending = projection ? projection.arbitrate.files + projection.classify.files + projection.examine.files : 0;
+  const waiting = projection ? TO_DECIDE.reduce((sum, a) => sum + projection[a].files, 0) : 0;
+  const decided = TO_DECIDE.reduce((sum, a) => sum + (data.progress?.find((p) => p.action === a)?.decided ?? 0), 0);
+  const pending = Math.max(0, waiting - decided);
   const steps: Step[] = [
     {
       view: "structure",
@@ -94,7 +96,7 @@ export default function Overview({ session, data, busy, onOpen, onDiagnose, onPr
     {
       view: "target",
       state: projection === undefined ? "loading" : projection === null ? "todo" : pending > 0 ? "review" : "clear",
-      result: projection === null ? t("overview.targetTodo") : projection && (pending > 0 ? t("overview.target", { count: pending, files: formatNumber(pending) }) : t("overview.targetClear", { count: projection.sites.length })),
+      result: projection === null ? t("overview.targetTodo") : projection && (pending > 0 ? t("overview.target", { count: pending, files: formatNumber(pending) }) : waiting > 0 ? t("overview.targetDecided") : t("overview.targetClear", { count: projection.sites.length })),
       run: onProject,
     },
   ];
@@ -114,7 +116,7 @@ export default function Overview({ session, data, busy, onOpen, onDiagnose, onPr
         ]} />
       </Panel>
 
-      <Panel title={t("overview.volumeTitle")} help={t("help.rot")}>
+      <Panel title={t("overview.volumeTitle")} help={t("help.rot", { count: org ? thresholdYears(org.obsolete_threshold_days) : years })}>
         {org ? <VolumeShare org={org} /> : org === null ? (
           <Empty title={t("overview.volumeEmptyTitle")} body={t("overview.volumeEmptyBody")} action={<Button variant="primary" onClick={onDiagnose} disabled={busy}>{t("diagnostic.run")}</Button>} />
         ) : null}

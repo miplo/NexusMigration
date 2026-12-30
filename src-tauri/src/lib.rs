@@ -1,6 +1,8 @@
 mod audit_export;
 mod db;
 mod dlp_scanner;
+mod duplicates;
+mod file_types;
 mod org_analyzer;
 mod projector;
 mod remediator;
@@ -235,7 +237,14 @@ fn audit_item(
         sharepoint_audit::check_size(&mut audit, size, config);
     }
     db::update_file_audit_status(conn, file_id, map_compliance_status(audit.status), None, None, None).map_err(failed)?;
-    for issue in &audit.issues {
+    let found = audit.issues.iter().map(|i| (map_issue_type(i.issue_type), map_issue_severity(i.severity), i.message.clone()));
+    let unsuitable = size_bytes.filter(|&size| size > 0).and_then(|_| file_types::unsuitable(&audit.name)).map(|kind| {
+        let severity = if file_types::needs_other_handling(kind) { DbIssueSeverity::Warning } else { DbIssueSeverity::Info };
+        (kind, severity, sharepoint_audit::describe(kind.as_str(), relative_path))
+    });
+    let mut count = 0;
+    for (issue_type, severity, message) in found.chain(unsuitable) {
+        count += 1;
         let row = DbAuditIssue {
             id: 0,
             file_id,
@@ -243,15 +252,15 @@ fn audit_item(
             sensitivity_level: db::SensitivityLevel::Internal,
             sensitivity_reasons: None,
             session_id,
-            issue_type: map_issue_type(issue.issue_type),
-            severity: map_issue_severity(issue.severity),
-            message: issue.message.clone(),
+            issue_type,
+            severity,
+            message,
             suggested_fix: None,
             created_at: Utc::now(),
         };
         db::insert_audit_issue(conn, &row).map_err(failed)?;
     }
-    Ok(audit.issues.len() as u64)
+    Ok(count)
 }
 
 /// Calcule les noms conformes proposés pour les éléments en anomalie. Écrit
@@ -1063,6 +1072,8 @@ async fn run_target_projection(
 ) -> Result<projector::ProjectionSummary, String> {
     // Verrouillage unique RAII (v1.2.2).
     let _operation_guard = state.acquire_operation()?;
+    let stop = state.cancel_flag()?;
+    stop.store(false, Ordering::SeqCst);
     let db = state.db_arc();
     tokio::task::spawn_blocking(move || {
         let sid: i64 = session_id
@@ -1098,7 +1109,7 @@ async fn run_target_projection(
 
         // Phase 2 : calcul sans verrou DB (classification + dédoublonnage).
         let send_cb: &(dyn Fn(projector::ProjectionProgress) + Send + Sync) = &send;
-        let decisions = projector::compute_projection_decisions(&input, sid, Some(send_cb));
+        let decisions = projector::compute_projection_decisions(&input, sid, &stop, Some(send_cb))?;
 
         // Phase 3 : persistance par lots transactionnels. Chaque lot prend le
         // verrou DB brièvement (`persist_projection_batch`, aucune émission de
@@ -1155,7 +1166,7 @@ async fn run_target_projection(
         // « Architecture cible » retrouve son dernier résumé sans recalcul.
         // Échec journalisé uniquement : le résumé reste retourné au frontend.
         if result.is_ok() {
-            let summary = projector::build_summary_from(&input.files, &decisions, sid);
+            let summary = projector::build_summary_from(&input, &decisions, sid);
             let persisted_snapshot = (|| -> Result<(), String> {
                 let json = serde_json::to_string(&summary).map_err(|e| e.to_string())?;
                 let conn = db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
@@ -1182,7 +1193,7 @@ async fn run_target_projection(
         drop(progress_tx);
         let _ = forwarder.join();
         result?;
-        Ok(projector::build_summary_from(&input.files, &decisions, sid))
+        Ok(projector::build_summary_from(&input, &decisions, sid))
     })
     .await
     .map_err(|e| format!("Tâche de projection terminée anormalement : {e}"))?
@@ -1211,6 +1222,57 @@ fn get_projection_summary(
 }
 
 /// V1.2.1 : exporte le plan de migration cible en CSV (BOM UTF-8).
+/// Note une décision pour des fichiers du plan, ou l'efface (`decision` absente).
+/// Rien n'est exécuté : les fichiers restent à leur place.
+#[tauri::command(async)]
+fn save_decisions(session_id: String, paths: Vec<String>, decision: Option<db::FileDecision>, state: State<'_, AppState>) -> Result<(), String> {
+    let id: i64 = session_id.parse().map_err(|_| format!("session_id invalide : {session_id:?}"))?;
+    let decision = decision.map(|d| {
+        let clean = |s: &str| s.trim().chars().take(1000).collect::<String>();
+        db::FileDecision { target: clean(&d.target), owner: clean(&d.owner), comment: clean(&d.comment), ..d }
+    });
+    if let Some(d) = &decision
+        && !db::DECISION_CHOICES.contains(&d.choice.as_str())
+    {
+        return Err(format!("Décision inconnue : {}", d.choice));
+    }
+    let conn = state.db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+    db::save_decisions(&conn, id, &paths, decision.as_ref()).map_err(|e| format!("Enregistrement de la décision impossible : {e}"))
+}
+
+#[tauri::command(async)]
+fn get_decision_progress(session_id: String, state: State<'_, AppState>) -> Result<Vec<db::DecisionProgress>, String> {
+    let id: i64 = session_id.parse().map_err(|_| format!("session_id invalide : {session_id:?}"))?;
+    let conn = state.db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+    db::decision_progress(&conn, id).map_err(|e| format!("Lecture des décisions impossible : {e}"))
+}
+
+#[tauri::command(async)]
+fn export_sensitive_csv(session_id: String, output_path: String, state: State<'_, AppState>) -> Result<usize, String> {
+    let id: i64 = session_id.parse().map_err(|_| format!("session_id invalide : {session_id:?}"))?;
+    if output_path.trim().is_empty() {
+        return Err("Chemin de sortie vide.".to_string());
+    }
+    let conn = state.db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+    ensure_audit_current(&conn, id)?;
+    audit_export::export_sensitive_csv_to_file(&conn, id, std::path::Path::new(&output_path))
+}
+
+#[tauri::command]
+fn get_obsolete_years(state: State<'_, AppState>) -> Result<i64, String> {
+    let conn = state.db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+    db::obsolete_years(&conn).map_err(|e| format!("Lecture du réglage impossible : {e}"))
+}
+
+#[tauri::command]
+fn set_obsolete_years(years: i64, state: State<'_, AppState>) -> Result<(), String> {
+    if !(1..=50).contains(&years) {
+        return Err("Le seuil doit être compris entre 1 et 50 ans.".to_string());
+    }
+    let conn = state.db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+    db::set_obsolete_years(&conn, years).map_err(|e| format!("Enregistrement du réglage impossible : {e}"))
+}
+
 #[tauri::command(async)]
 fn export_target_migration_csv(session_id: String, output_path: String, state: State<'_, AppState>) -> Result<usize, String> {
     let id: i64 = session_id.parse().map_err(|_| format!("session_id invalide : {session_id:?}"))?;
@@ -1252,6 +1314,8 @@ async fn analyze_organization(
 ) -> Result<crate::org_analyzer::OrgDiagnosticReport, String> {
     // Verrouillage unique RAII : libéré automatiquement en sortie de fonction.
     let _operation_guard = state.acquire_operation()?;
+    let stop = state.cancel_flag()?;
+    stop.store(false, Ordering::SeqCst);
     let db = state.db_arc();
     tokio::task::spawn_blocking(move || {
         let (progress_tx, progress_rx) =
@@ -1280,7 +1344,7 @@ async fn analyze_organization(
             ensure_audit_current(&conn, sid).and_then(|()| crate::org_analyzer::load_org_input(&conn, sid))
         };
         let result = match input {
-            Ok(input) => crate::org_analyzer::analyze_org_input(&input, sid, &progress_tx),
+            Ok(input) => crate::org_analyzer::analyze_org_input(&input, sid, &stop, &progress_tx),
             Err(e) => Err(e),
         };
         // V1.2.4 — persistance du snapshot du diagnostic dans la table
@@ -1452,6 +1516,11 @@ pub fn run() {
             list_sessions,
             delete_session,
             get_release_notes,
+            save_decisions,
+            get_decision_progress,
+            export_sensitive_csv,
+            get_obsolete_years,
+            set_obsolete_years,
             get_recovery_info,
             list_sensitive_files,
             get_audit_issues,
@@ -1634,7 +1703,7 @@ mod tests {
     /// Le moteur lit et propose ; seuls ses exports et sa base sont écrits.
     #[test]
     fn aucune_commande_ne_modifie_les_fichiers_analyses() {
-        let sources = [include_str!("lib.rs"), include_str!("audit_export.rs"), include_str!("projector.rs"), include_str!("remediator.rs"), include_str!("smb_scanner.rs")];
+        let sources = [include_str!("lib.rs"), include_str!("audit_export.rs"), include_str!("projector.rs"), include_str!("remediator.rs"), include_str!("smb_scanner.rs"), include_str!("duplicates.rs"), include_str!("file_types.rs")];
         for source in sources {
             let code = source.split("#[cfg(test)]").next().unwrap();
             for call in ["fs::rename", "fs::copy", "fs::remove", "set_times"] {

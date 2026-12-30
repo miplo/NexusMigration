@@ -17,7 +17,7 @@
     "list": "All analyses",
     "overview": "Overview",
     "structure": "Folder structure",
-    "names": "Names and paths",
+    "names": "Compatibility",
     "sensitive": "Sensitive data",
     "diagnostic": "Diagnostic",
     "target": "Target architecture"
@@ -48,7 +48,14 @@
     "perPage": "Rows per page",
     "previous": "Previous page",
     "next": "Next page",
-    "pdfLimit": "First {{shown}} rows of {{total}}. The full list is available in the application and, for names and paths, as a CSV export."
+    "pdfLimit": "First {{shown}} rows of {{total}}. The full list is in the application and its CSV exports.",
+    "selected_one": "{{rows}} file ticked",
+    "selected_other": "{{rows}} files ticked",
+    "selected_zero": "No file ticked",
+    "selectAll": "Tick all {{rows}} in the list",
+    "selectNone": "Untick all",
+    "selectPage": "Tick this page",
+    "selectRow": "Tick {{name}}"
   },
   "toast": {
     "saved": "File saved.",
@@ -80,7 +87,8 @@
     "stop": "Stop",
     "stopping": "Stopping…",
     "scanDone": "Analysis of “{{name}}” complete.",
-    "scanStopped": "Analysis of “{{name}}” stopped. Items already read are kept."
+    "scanStopped": "Analysis of “{{name}}” stopped. Items already read are kept.",
+    "stopped": "Stopped. The previous result is kept."
   },
   "step": {
     "metrics": "Measuring volumes",
@@ -100,7 +108,7 @@
   },
   "delete": {
     "title": "Delete this analysis?",
-    "body": "The inventory, issues, diagnostic and architecture computed for this analysis will be removed from the application. The analysed files are not touched.",
+    "body": "The inventory, issues, diagnostic and plan of this analysis will be erased from the application. If it is the last analysis of this folder, recorded decisions will be erased too. Analysed files are not touched.",
     "confirm": "Delete the analysis"
   },
   "overview": {
@@ -113,9 +121,9 @@
     "structure_one": "{{folders}} folder too deep or catch-all",
     "structure_other": "{{folders}} folders too deep or catch-all",
     "structureClear": "No folder too deep or catch-all",
-    "names_one": "{{issues}} issue to fix before SharePoint",
-    "names_other": "{{issues}} issues to fix before SharePoint",
-    "namesClear": "Every name is accepted by SharePoint",
+    "names_one": "{{issues}} point to check before SharePoint",
+    "names_other": "{{issues}} points to check before SharePoint",
+    "namesClear": "Names and file types suit SharePoint",
     "sensitive_one": "{{files}} file to protect",
     "sensitive_other": "{{files}} files to protect",
     "sensitiveClear": "No sensitive file spotted",
@@ -127,7 +135,8 @@
     "target_one": "{{files}} file awaits your decision",
     "target_other": "{{files}} files await your decision",
     "targetClear_one": "Files suggested in {{count}} site",
-    "targetClear_other": "Files suggested across {{count}} sites"
+    "targetClear_other": "Files suggested across {{count}} sites",
+    "targetDecided": "All decisions are made"
   },
   "structure": {
     "root": "(analysed folder)",
@@ -152,12 +161,12 @@
     "more_other": "and {{count}} more"
   },
   "names": {
-    "intro": "SharePoint would reject or alter these names. An accepted name is suggested for each; rename in File Explorer if you agree. A badly named folder is reported only once.",
+    "intro": "Names SharePoint would reject or change, and file types that would not work as well there. Renaming or handling these files is up to you. A badly named folder is reported once.",
     "problem": "Problem",
     "allProblems": "All problems",
-    "fix": "Suggested name",
+    "fix": "Suggested name or advice",
     "emptyTitle": "No issue",
-    "emptyBody": "Every name and path in this analysis is accepted by SharePoint.",
+    "emptyBody": "All names, paths and file types of this analysis suit SharePoint.",
     "length": "Path of {{path}} characters, name of {{name}}",
     "chars": "Rejected: {{list}}"
   },
@@ -182,7 +191,6 @@
     "volume": "Volume breakdown",
     "useful": "Recent",
     "duplicates": "Duplicates",
-    "obsolete": "Old (over 5 years)",
     "trivial": "Empty or temporary",
     "recommendations": "Advice",
     "noRecommendation": "No particular advice: the folder tree is healthy.",
@@ -206,7 +214,9 @@
     "restricted": "Restricted",
     "confidential": "Confidential",
     "catchall": "Catch-all folders",
-    "noCatchall": "No catch-all folder."
+    "noCatchall": "No catch-all folder.",
+    "obsolete_one": "Old (over {{count}} year)",
+    "obsolete_other": "Old (over {{count}} years)"
   },
   "target": {
     "run": "Suggest a plan",
@@ -229,10 +239,11 @@
       "migrate": "Rule and keywords",
       "arbitrate": "Spotted by",
       "examine": "Last modified",
-      "duplicate": "Copy kept"
+      "duplicate": "Copy kept",
+      "separate": "Type and advice"
     },
     "note": {
-      "unverified_large": "Possible duplicate, not compared: over 100 MB",
+      "unverified_large": "Possible duplicate: same size, start and end, but over 100 MB, so not fully read",
       "unverified_unreadable": "Possible duplicate, not compared: unreadable file"
     },
     "unverified_one": "{{files}} file may be a duplicate: its content could not be compared.",
@@ -280,16 +291,17 @@
     "failed": "PDF not created: {{reason}}",
     "overview": "overview",
     "structure": "structure",
-    "names": "names",
+    "names": "compatibility",
     "sensitive": "sensitive-data",
     "diagnostic": "diagnostic",
     "target": "architecture"
   },
   "help": {
-    "rot": "A file is called old if unchanged for over 5 years: it may still be useful or have to be kept. A duplicate is counted only if its content is identical. Each file is counted only once.",
     "sensitivity": "Restricted: social security number, health, social care, justice, passwords. Confidential: banking, identity documents, payroll and human resources. Other files matched no pattern.",
     "depth": "Number of nested folders above a file. Aim for two or three levels in SharePoint.",
-    "catchall": "Folders whose name carries no business meaning, such as “Misc” or “New folder”."
+    "catchall": "Folders whose name carries no business meaning, such as “Misc” or “New folder”.",
+    "rot_one": "A file is called old if it has not changed for over {{count}} year: it may still be useful or have to be kept. A duplicate is counted only if its content is identical, whatever its name. Each file is counted once.",
+    "rot_other": "A file is called old if it has not changed for over {{count}} years: it may still be useful or have to be kept. A duplicate is counted only if its content is identical, whatever its name. Each file is counted once."
   },
   "recovery_one": "{{count}} analysis was interrupted during the last use. What had been read is kept.",
   "recovery_other": "{{count}} analyses were interrupted during the last use. What had been read is kept.",
@@ -313,7 +325,14 @@
     "trailing_dots": "Trailing dots",
     "empty_file": "Empty file",
     "max_size_exceeded": "Maximum size exceeded",
-    "invalid_extension": "Invalid extension"
+    "invalid_extension": "Invalid extension",
+    "type_database": "Database",
+    "type_mailbox": "Outlook archive",
+    "type_shortcut": "Windows shortcut",
+    "type_notebook": "OneNote notebook",
+    "type_program": "Program or script",
+    "type_disk_image": "Disk image",
+    "type_linked": "File that may have links"
   },
   "severity": {
     "info": "Info",
@@ -370,11 +389,14 @@
     "classify": "To classify",
     "classifyHelp": "No rule recognises these files. Add keywords or choose a destination.",
     "examine": "To review",
-    "examineHelp": "Unchanged for over 5 years. Check whether to keep, archive or discard them.",
     "duplicate": "Duplicates",
-    "duplicateHelp": "Same content as another file in the plan.",
+    "duplicateHelp": "Same content as another file of the plan, even under another name.",
     "empty": "Empty or temporary",
-    "emptyHelp": "Files with no content, or created by software for its own use."
+    "emptyHelp": "Files with no content, or created by software for its own use.",
+    "examineHelp_one": "Unchanged for over {{count}} year. Check whether to keep, archive or dispose of them.",
+    "examineHelp_other": "Unchanged for over {{count}} years. Check whether to keep, archive or dispose of them.",
+    "separate": "Handle separately",
+    "separateHelp": "Databases, Outlook archives, shortcuts, programs: SharePoint accepts them, but a plain copy does not suit them."
   },
   "crash": {
     "title": "The display has stopped",
@@ -400,5 +422,50 @@
     "identite": "Identity document",
     "banque": "Banking",
     "rh": "Human resources"
+  },
+  "obsolete": {
+    "label": "A file is old after",
+    "years_one": "{{count}} year",
+    "years_other": "{{count}} years",
+    "outdated_one": "This result uses {{count}} year: recalculate to apply the new threshold.",
+    "outdated_other": "This result uses {{count}} years: recalculate to apply the new threshold."
+  },
+  "decision": {
+    "title_one": "Decision for {{files}} file",
+    "title_other": "Decision for {{files}} files",
+    "label": "Decision",
+    "decide": "Decide",
+    "edit": "Edit the decision",
+    "record": "Record a decision",
+    "clear": "Clear the decision",
+    "migrate": "Migrate",
+    "migrateHelp": "to a SharePoint site.",
+    "keep": "Leave out of SharePoint",
+    "keepHelp": "The file stays where it is, or in a business application.",
+    "archive": "Archive",
+    "archiveHelp": "To be kept without regular use.",
+    "delete": "To delete",
+    "deleteHelp": "With the department's agreement and, for a French public body, approval from the Archives.",
+    "waiting": "Waiting",
+    "waitingHelp": "An answer is needed before deciding.",
+    "target": "Chosen destination",
+    "targetNeeded": "The plan suggests no site for these files: enter one.",
+    "owner": "Owner",
+    "comment": "Comment",
+    "note": "NexusMigration records your decision and does not touch the files. It is kept if you analyse this folder again.",
+    "outdated": "To review: file changed since",
+    "all": "All",
+    "open": "To decide",
+    "done": "Decided",
+    "progress": "{{decided}} / {{total}} decided"
+  },
+  "issueAdvice": {
+    "type_database": "Shared use would not work there. Leave it on a server, or replace it with a list or an application.",
+    "type_mailbox": "Import it into a mailbox instead.",
+    "type_shortcut": "It will still point to the old location. Create a link again if needed.",
+    "type_notebook": "Move it from OneNote: copying its files is not enough.",
+    "type_program": "Keep it out of SharePoint, in a space managed by IT.",
+    "type_disk_image": "Keep it on storage: it cannot be opened from SharePoint.",
+    "type_linked": "It may depend on nearby images or drawings. Check the links after the migration."
   }
 }
