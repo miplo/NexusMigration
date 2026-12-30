@@ -165,7 +165,7 @@
     "intro": "Fichiers à placer dans un espace à accès limité.",
     "reasons": "Repéré par",
     "emptyTitle": "Aucun fichier sensible repéré",
-    "emptyBody": "Aucun motif de donnée de santé, bancaire ou RH n'a été trouvé dans cette analyse.",
+    "emptyBody": "Aucun motif de donnée de santé, sociale, bancaire, d'identité ou RH n'a été trouvé dans cette analyse.",
     "limits": "La détection se fait sur ce poste et seules les catégories sont enregistrées, jamais les valeurs. Le contenu n'est lu que pour les petits fichiers texte (.txt, .csv, .md, .xml, .json, .log). Les PDF, Word et Excel sont jugés sur leur nom et leur dossier : un fichier absent de cette liste n'est donc pas forcément sans risque."
   },
   "level": {
@@ -287,12 +287,12 @@
   },
   "help": {
     "rot": "Un fichier est dit ancien s'il n'a pas changé depuis plus de 5 ans : il peut rester utile ou devoir être conservé. Un doublon n'est compté que si son contenu est identique. Chaque fichier n'est compté qu'une fois.",
-    "sensitivity": "Restreint : numéro de sécurité sociale, santé, social. Confidentiel : IBAN, banque, paie et ressources humaines. Les autres fichiers n'ont déclenché aucun motif.",
+    "sensitivity": "Restreint : numéro de sécurité sociale, santé, social, justice, mots de passe. Confidentiel : banque, pièces d'identité, paie et ressources humaines. Les autres fichiers n'ont déclenché aucun motif.",
     "depth": "Nombre de dossiers imbriqués au-dessus d'un fichier. Visez deux ou trois niveaux dans SharePoint.",
     "catchall": "Dossiers au nom sans signification métier, comme « Divers », « Vrac » ou « Nouveau dossier »."
   },
-  "recovery_one": "{{count}} analyse interrompue lors de la dernière utilisation a été retirée.",
-  "recovery_other": "{{count}} analyses interrompues lors de la dernière utilisation ont été retirées.",
+  "recovery_one": "{{count}} analyse a été interrompue lors de la dernière utilisation. Ce qui avait été lu est conservé.",
+  "recovery_other": "{{count}} analyses ont été interrompues lors de la dernière utilisation. Ce qui avait été lu est conservé.",
   "status": {
     "pending": "En attente",
     "scanning": "En cours",
@@ -302,7 +302,8 @@
     "migrating": "Migration en cours",
     "migrated": "Migrée",
     "failed": "Échec",
-    "cancelled": "Arrêtée"
+    "cancelled": "Arrêtée",
+    "interrupted": "Interrompue"
   },
   "issueType": {
     "path_too_long": "Chemin trop long",
@@ -358,7 +359,8 @@
     "unknown": "Relevé depuis la v2.6",
     "skipped_one": "{{items}} élément ignoré",
     "skipped_other": "{{items}} éléments ignorés",
-    "skippedHelp": "Les éléments cachés, système ou temporaires sont ignorés volontairement. Ils ne seraient pas migrés."
+    "skippedHelp": "Les éléments cachés, système ou temporaires sont ignorés volontairement. Ils ne seraient pas migrés.",
+    "unknownInterrupted": "Inconnu : analyse interrompue"
   },
   "plan": {
     "migrate": "Destination proposée",
@@ -378,5 +380,25 @@
     "title": "L'affichage s'est arrêté",
     "body": "Vos analyses sont conservées. Rechargez la page ; si l'erreur revient, transmettez le message ci-dessous.",
     "reload": "Recharger"
+  },
+  "partial": {
+    "interrupted": "L'application s'est fermée avant la fin de cette analyse",
+    "cancelled": "Cette analyse a été arrêtée avant la fin",
+    "failed": "Cette analyse a échoué avant la fin",
+    "body": "Seule une partie du dossier a été lue : les chiffres et le plan sont partiels. Relancez l'analyse pour tout couvrir.",
+    "rescan": "Relancer l'analyse"
+  },
+  "reason": {
+    "found": "{{label}} : {{term}}",
+    "nir": "Numéro de sécurité sociale",
+    "iban": "IBAN",
+    "coordonnees_bancaires": "Coordonnées bancaires",
+    "bic_swift": "BIC",
+    "sante": "Santé ou social",
+    "justice": "Justice",
+    "secret": "Accès",
+    "identite": "Pièce d'identité",
+    "banque": "Banque",
+    "rh": "Ressources humaines"
   }
 }

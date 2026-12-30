@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { DataTable, Empty, LevelBadge, Loading, Panel, PathText, Segments } from "../components/ui";
 import type { ViewProps } from "../lib/analysis";
+import { reasonText } from "../lib/reasons";
 
 type Level = "all" | "restricted" | "confidential";
 
@@ -21,13 +22,13 @@ export default function Sensitive({ data }: ViewProps) {
         key={data.sessionId}
         rows={active === "all" ? sensitive : sensitive.filter((f) => f.sensitivity_level === active)}
         rowKey={(f) => f.id}
-        searchText={(f) => `${f.relative_path} ${f.sensitivity_reasons ?? ""}`}
+        searchText={(f) => `${f.relative_path} ${reasonText(f.sensitivity_reasons, t)}`}
         empty={t("table.noMatch")}
         toolbar={<Segments label={t("fields.level")} value={active} onChange={setLevel} options={[{ value: "all", label: t("common.all"), count: count("all") }, { value: "restricted", label: t("level.restricted"), count: count("restricted") }, { value: "confidential", label: t("level.confidential"), count: count("confidential") }]} />}
         columns={[
           { key: "path", label: t("fields.path"), className: "w-1/2", render: (f) => <PathText path={f.relative_path} /> },
           { key: "level", label: t("fields.level"), render: (f) => <LevelBadge level={f.sensitivity_level} /> },
-          { key: "reasons", label: t("sensitive.reasons"), render: (f) => (f.sensitivity_reasons ? <PathText path={f.sensitivity_reasons.split(";").join(", ")} /> : "—") },
+          { key: "reasons", label: t("sensitive.reasons"), render: (f) => reasonText(f.sensitivity_reasons, t) || "—" },
         ]}
       />
       {note}

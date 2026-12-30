@@ -11,7 +11,7 @@ function renderInlineMarkdown(text: string): string {
 export default function ReleaseNotes({ markdown }: { markdown: string }) {
   const blocks: ReactNode[] = [];
   // Le README décrit aussi l'installation : seul le journal des versions est utile ici.
-  const start = markdown.search(/^## Release notes\s*$/m);
+  const start = markdown.search(/^## (Release notes|Notes de version)\s*$/m);
   const history = start < 0 ? markdown : markdown.slice(markdown.indexOf("\n", start) + 1);
   const lines = history.split(/\r?\n/);
   let listItems: string[] = [];

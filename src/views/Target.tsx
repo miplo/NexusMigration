@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { Badge, Button, DataTable, Empty, LevelBadge, Loading, Meter, Panel, PathText, Segments, type Column } from "../components/ui";
 import type { ViewProps } from "../lib/analysis";
 import { errorText, formatBytes, formatDate, formatNumber, formatPercent } from "../lib/format";
+import { reasonText } from "../lib/reasons";
 import type { PlanFile, ProjectionAction, ProjectionSummary } from "../types/migration";
 
 const ACTIONS: ProjectionAction[] = ["migrate", "arbitrate", "classify", "examine", "duplicate", "empty"];
@@ -27,7 +28,8 @@ function PlanFiles({ projection, action }: { projection: ProjectionSummary; acti
     const value = f.projection_reason ?? "";
     if (action === "examine") return formatDate(value, false);
     if (action === "duplicate") return <PathText path={value} />;
-    return value.split(";").join(", ");
+    if (action === "arbitrate") return reasonText(value, t);
+    return value;
   };
   const columns: Column<PlanFile>[] = [
     { key: "path", label: t("fields.path"), className: action === "migrate" ? "w-[34%]" : "w-1/2", render: (f) => <PathText path={f.relative_path} /> },
@@ -39,7 +41,7 @@ function PlanFiles({ projection, action }: { projection: ProjectionSummary; acti
     ...(action === "arbitrate" || action === "empty" ? [] : [{ key: "level", label: t("fields.level"), render: (f: PlanFile) => (f.sensitivity_level === "restricted" || f.sensitivity_level === "confidential" ? <LevelBadge level={f.sensitivity_level} /> : "—") }]),
     { key: "size", label: t("fields.volume"), numeric: true, className: "whitespace-nowrap", render: (f) => formatBytes(f.size_bytes) },
   ];
-  return <DataTable rows={files} columns={columns} rowKey={(f) => f.relative_path} searchText={(f) => `${f.relative_path} ${f.projected_site ?? ""} ${f.projection_reason ?? ""}`} empty={t("target.noFile")} />;
+  return <DataTable rows={files} columns={columns} rowKey={(f) => f.relative_path} searchText={(f) => `${f.relative_path} ${f.projected_site ?? ""} ${action === "arbitrate" ? reasonText(f.projection_reason, t) : f.projection_reason ?? ""}`} empty={t("target.noFile")} />;
 }
 
 export default function Target({ data, busy, task, onRun, onExport, onEditRules }: ViewProps & { onRun: () => void; onExport: () => void; onEditRules: () => void }) {

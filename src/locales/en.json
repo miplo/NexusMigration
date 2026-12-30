@@ -165,7 +165,7 @@
     "intro": "Files to place in a restricted area.",
     "reasons": "Spotted by",
     "emptyTitle": "No sensitive file spotted",
-    "emptyBody": "No health, banking or HR pattern was found in this analysis.",
+    "emptyBody": "No health, social care, banking, identity or HR pattern was found in this analysis.",
     "limits": "Detection runs on this computer and only categories are stored, never values. Content is read only for small text files (.txt, .csv, .md, .xml, .json, .log). PDF, Word and Excel files are judged on their name and folder: a file missing from this list is therefore not necessarily safe."
   },
   "level": {
@@ -287,12 +287,12 @@
   },
   "help": {
     "rot": "A file is called old if unchanged for over 5 years: it may still be useful or have to be kept. A duplicate is counted only if its content is identical. Each file is counted only once.",
-    "sensitivity": "Restricted: social security number, health, social care. Confidential: IBAN, banking, payroll and human resources. Other files matched no pattern.",
+    "sensitivity": "Restricted: social security number, health, social care, justice, passwords. Confidential: banking, identity documents, payroll and human resources. Other files matched no pattern.",
     "depth": "Number of nested folders above a file. Aim for two or three levels in SharePoint.",
     "catchall": "Folders whose name carries no business meaning, such as “Misc” or “New folder”."
   },
-  "recovery_one": "{{count}} analysis interrupted during the last use was removed.",
-  "recovery_other": "{{count}} analyses interrupted during the last use were removed.",
+  "recovery_one": "{{count}} analysis was interrupted during the last use. What had been read is kept.",
+  "recovery_other": "{{count}} analyses were interrupted during the last use. What had been read is kept.",
   "status": {
     "pending": "Pending",
     "scanning": "Running",
@@ -302,7 +302,8 @@
     "migrating": "Migrating",
     "migrated": "Migrated",
     "failed": "Failed",
-    "cancelled": "Stopped"
+    "cancelled": "Stopped",
+    "interrupted": "Interrupted"
   },
   "issueType": {
     "path_too_long": "Path too long",
@@ -358,7 +359,8 @@
     "unknown": "Recorded since v2.6",
     "skipped_one": "{{items}} item skipped",
     "skipped_other": "{{items}} items skipped",
-    "skippedHelp": "Hidden, system or temporary items are skipped on purpose. They would not be migrated."
+    "skippedHelp": "Hidden, system or temporary items are skipped on purpose. They would not be migrated.",
+    "unknownInterrupted": "Unknown: analysis interrupted"
   },
   "plan": {
     "migrate": "Suggested destination",
@@ -378,5 +380,25 @@
     "title": "The display has stopped",
     "body": "Your analyses are safe. Reload the page; if the error comes back, pass on the message below.",
     "reload": "Reload"
+  },
+  "partial": {
+    "interrupted": "The application closed before this analysis was complete",
+    "cancelled": "This analysis was stopped before the end",
+    "failed": "This analysis failed before the end",
+    "body": "Only part of the folder was read: figures and plan are partial. Run the analysis again to cover everything.",
+    "rescan": "Run again"
+  },
+  "reason": {
+    "found": "{{label}}: {{term}}",
+    "nir": "Social security number",
+    "iban": "IBAN",
+    "coordonnees_bancaires": "Bank details",
+    "bic_swift": "BIC",
+    "sante": "Health or social care",
+    "justice": "Justice",
+    "secret": "Credentials",
+    "identite": "Identity document",
+    "banque": "Banking",
+    "rh": "Human resources"
   }
 }

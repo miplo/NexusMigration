@@ -100,7 +100,7 @@ export function SeverityBadge({ severity }: { severity: IssueSeverity }) {
 
 export function StatusBadge({ status }: { status: SessionStatus }) {
   const { t } = useTranslation();
-  const tone: Tone = status === "failed" ? "bad" : status === "cancelled" ? "warning" : ["scanned", "audited", "migrated"].includes(status) ? "good" : "info";
+  const tone: Tone = status === "failed" ? "bad" : status === "cancelled" || status === "interrupted" ? "warning" : ["scanned", "audited", "migrated"].includes(status) ? "good" : "info";
   return <Badge tone={tone}>{t(`status.${status}`)}</Badge>;
 }
 

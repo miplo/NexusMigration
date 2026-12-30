@@ -45,7 +45,7 @@ pub fn build_audit_csv(rows: &[AuditExportRow]) -> String {
             &describe(&row.issue_type, &row.relative_path),
             row.proposed_path.as_deref().unwrap_or_default(),
             sensitivity_label(&row.sensitivity_level),
-            &row.sensitivity_reasons.as_deref().unwrap_or_default().replace(';', ", "),
+            &crate::dlp_scanner::reason_labels(row.sensitivity_reasons.as_deref().unwrap_or_default()),
         ]));
     }
     out
@@ -77,7 +77,7 @@ mod tests {
         assert!(csv.starts_with('\u{FEFF}'));
         assert_eq!(
             csv.lines().nth(1).unwrap(),
-            "\"A/note; \"\"v1\"\" .pdf \";Avertissement;Espace au début ou à la fin du nom;\"A/note; _v1_ .pdf\";Confidentiel;iban, bic_swift"
+            "\"A/note; \"\"v1\"\" .pdf \";Avertissement;Espace au début ou à la fin du nom;\"A/note; _v1_ .pdf\";Confidentiel;IBAN, BIC"
         );
     }
 }

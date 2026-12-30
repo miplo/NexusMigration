@@ -73,6 +73,7 @@ if (shown.trim() !== "") {
   writeFileSync(join(folder, "RH/Paie/bulletin_de_paie.txt"), "salaire");
   writeFileSync(join(folder, "CIAS/dossier social.txt"), "x");
   writeFileSync(join(folder, "Urbanisme/plan.txt"), "plan");
+  writeFileSync(join(folder, "CIAS/Certificat MDPH.pdf"), "x");
   await click("Nouvelle analyse", menu);
   await until("champ du dossier", () => run("!!document.querySelector('#source-path')"));
   await run(`(() => { const i = document.querySelector("#source-path"); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(i, ${JSON.stringify(folder)}); i.dispatchEvent(new Event("input", { bubbles: true })); })()`);
@@ -91,6 +92,17 @@ if (shown.trim() !== "") {
     await wait(300);
   }
   console.log("Pages visitées, dernière :", await title());
+  await click("Données sensibles", menu);
+  await until("motif en toutes lettres", async () => /Santé ou social\s: MDPH/.test(await text()));
+  await click("Notes de version", menu);
+  await until("notes en français", async () => (await text()).includes("Données sensibles mieux repérées"));
+  await click("Fermer");
+  // Une seconde ouverture doit s'arrêter d'elle-même et laisser la première intacte.
+  const second = spawn(exe, [], { stdio: "ignore" });
+  let closed = false;
+  second.on("exit", () => (closed = true));
+  await until("fermeture de la seconde ouverture", () => closed);
+  await until("première fenêtre toujours active", async () => exited === null && (await title()) === "Données sensibles");
 }
 const capture = await send("Page.captureScreenshot");
 if (capture.result?.data) writeFileSync(shot, Buffer.from(capture.result.data, "base64"));

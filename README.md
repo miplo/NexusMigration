@@ -1,4 +1,4 @@
-# NexusMigration — v2.6.1
+# NexusMigration — v2.6.2
 
 **NexusMigration** (by SYNÍR Studio) is a Windows desktop application
 (Tauri v2 · Rust · React 19 · TypeScript) dedicated to **auditing SMB file
@@ -165,6 +165,26 @@ reports are **not** encrypted. The database holds tables `sessions`, `scanned_fi
 [GNU AGPL-3.0](LICENSE).
 
 ## Release notes
+
+French version, shown in the French interface: [NOTES-DE-VERSION.md](NOTES-DE-VERSION.md).
+
+### v2.6.2 — Sensitive data better spotted
+
+- Social care and health files (MDPH, APA, RSA, prescriptions…) now go to
+  "To arbitrate", with no destination.
+- Bank details, identity documents and password files are flagged.
+- Amendments, applications and sanctions about public contracts or planning are no
+  longer flagged as HR data, nor is the word "bic" on its own.
+- An interrupted analysis keeps what was read and can be run again. It used to be
+  erased at the next start.
+- Opening the application twice brings the existing window forward instead of
+  erasing the analysis in progress.
+- A failed save stops the analysis with a message instead of blocking it.
+- A message explains why the database cannot be opened. The application used to
+  close silently.
+- Reasons are spelled out; release notes follow the interface language.
+- **Run again:** diagnostics and plans computed with the previous rules are
+  removed. Analyses are kept and updated.
 
 ### v2.6.1 — Blank window fixed
 

@@ -19,7 +19,8 @@ export type SessionStatus =
   | "migrating"
   | "migrated"
   | "failed"
-  | "cancelled";
+  | "cancelled"
+  | "interrupted";
 
 /** `Session` (Rust). */
 export interface Session {

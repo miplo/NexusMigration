@@ -13,23 +13,100 @@ use std::sync::OnceLock;
 
 pub const MAX_TEXT_BYTES: u64 = 512 * 1024;
 pub const SAMPLE_BYTES: usize = 64 * 1024;
-/// Préfixe des motifs de santé dans `sensitivity_reasons`.
+/// Préfixe des motifs de santé ou sociaux dans `sensitivity_reasons`.
 pub const HEALTH_REASON_PREFIX: &str = "sante:";
 const TEXT_EXTS: &[&str] = &["txt", "csv", "md", "xml", "json", "log"];
-// Expressions sans accents, comparées mot à mot (pluriels admis).
+
+/// Où chercher une expression : partout, ou seulement dans le chemin quand elle
+/// serait trop ambiguë dans un contenu.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope { Anywhere, Path }
+
+/// Famille d'expressions. Un motif s'enregistre sous la forme `code:expression`.
+struct Family {
+    code: &'static str,
+    level: SensitivityLevel,
+    scope: Scope,
+    /// Comparées mot à mot, sans tenir compte des accents (pluriels admis).
+    terms: &'static [&'static str],
+    /// Contextes qui écartent l'expression, faute de désigner une personne.
+    except: &'static [&'static str],
+}
+
+use Scope::{Anywhere, Path as InPath};
+use SensitivityLevel::{Confidential, Restricted};
+
+/// Commande publique et urbanisme : on y parle d'avenants, de candidatures et
+/// de sanctions sans qu'aucun agent soit concerné.
+const PUBLIC_CONTRACTS: &[&str] = &[
+    "marché", "marché public", "marchés publics", "MAPA", "DCE", "appel d'offres", "appel à projets", "consultation", "lot",
+    "entreprise", "fournisseur", "prestataire", "travaux", "voirie", "maîtrise d'œuvre", "délégation de service public", "DSP",
+    "concession", "convention", "subvention", "bail", "assurance", "urbanisme", "PLU", "PLUi", "infraction", "label",
+];
+/// Les seuls contextes assez précis pour être cherchés dans un contenu : une
+/// lettre de candidature parle aussi d'« entreprise ».
+const PUBLIC_CONTRACT_CONTENT: &[&str] = &["marché public", "marchés publics", "appel d'offres", "MAPA", "DCE", "PLU", "PLUi"];
+/// Contexte RH dans le chemin : il l'emporte sur les exceptions ci-dessus.
+const HR_CONTEXT: &[&str] = &["RH", "ressources humaines", "paie", "personnel", "carrière", "recrutement", "contrat de travail"];
+
+const FAMILIES: &[Family] = &[
+    Family {
+        code: "sante", level: Restricted, scope: Anywhere, except: &[],
+        terms: &[
+            "arrêt maladie", "arrêt de travail", "congé maladie", "certificat médical", "certificats médicaux",
+            "visite médicale", "médecine du travail", "RQTH", "inaptitude", "accident de travail", "accident du travail",
+            "dossier social", "dossier médical", "dossiers médicaux", "suivi médical", "restriction médicale", "expertise médicale",
+            "ordonnance médicale", "carte vitale", "MDPH", "allocation adulte handicapé", "allocation aux adultes handicapés",
+            "prestation de compensation du handicap", "allocation personnalisée d'autonomie", "revenu de solidarité active",
+            "aide sociale", "projet d'accueil individualisé", "information préoccupante", "protection de l'enfance",
+        ],
+    },
+    Family {
+        code: "sante", level: Restricted, scope: InPath, except: &[],
+        terms: &[
+            "AAH", "AEEH", "allergie", "hospitalisation", "invalidité", "curatelle", "surendettement", "quotient familial",
+            "carnet de santé", "vaccination", "médecin traitant", "secours financier",
+        ],
+    },
+    // « Norme APA » et clé de chiffrement RSA mises à part.
+    Family { code: "sante", level: Restricted, scope: InPath, except: &["norme", "style", "bibliographie"], terms: &["APA"] },
+    Family { code: "sante", level: Restricted, scope: InPath, except: &["clé", "clef", "SSH", "SSL", "chiffrement", "certificat"], terms: &["RSA"] },
+    Family { code: "sante", level: Restricted, scope: InPath, except: &["budget", "arrêté", "conseil", "mise sous tutelle administrative"], terms: &["tutelle"] },
+    Family {
+        code: "sante", level: Restricted, scope: InPath, terms: &["ordonnance"],
+        except: &["ordonnance du", "ordonnance n", "ordonnance no", "ordonnance numéro", "ordonnance relative", "ordonnance portant", "juridique", "décret", "loi", "marchés publics", "tribunal"],
+    },
+    Family { code: "justice", level: Restricted, scope: Anywhere, except: &[], terms: &["casier judiciaire"] },
+    Family {
+        code: "secret", level: Restricted, scope: InPath,
+        terms: &["mot de passe", "password", "identifiants de connexion", "keepass", "kdbx"],
+        except: &["politique", "charte", "guide", "procédure", "sensibilisation", "affiche", "oublié", "réinitialiser", "réinitialisation"],
+    },
+    Family {
+        code: "identite", level: Confidential, scope: InPath,
+        terms: &[
+            "passeport", "carte d'identité", "carte identité", "carte nationale d'identité", "CNI", "pièce d'identité", "pièce identité",
+            "titre de séjour", "permis de conduire", "livret de famille", "acte de naissance", "acte de mariage", "acte de décès",
+        ],
+        except: &["vacances", "loisirs", "jeunes", "culture", "touristique", "civisme", "visuelle", "graphique"],
+    },
+    Family {
+        code: "banque", level: Confidential, scope: InPath, except: &[],
+        terms: &["RIB", "IBAN", "relevé d'identité bancaire", "relevé bancaire", "relevé de compte", "coordonnées bancaires", "mandat SEPA", "prélèvement SEPA"],
+    },
+    Family {
+        code: "rh", level: Confidential, scope: Anywhere, except: &[],
+        terms: &[
+            "bulletin de paie", "bulletin paie", "bulletin de salaire", "fiche de paie", "fiche paie", "salaire",
+            "évaluation annuelle", "entretien professionnel", "contrat de travail", "lettre de motivation",
+        ],
+    },
+    Family { code: "rh", level: Confidential, scope: Anywhere, except: PUBLIC_CONTRACTS, terms: &["rémunération", "avenant", "sanction", "disciplinaire", "candidature"] },
+    Family { code: "rh", level: Confidential, scope: InPath, except: &[], terms: &["CV"] },
+];
+
+/// Mots qui confirment qu'un IBAN sert de coordonnées bancaires.
 const BANKING_WORDS: &[&str] = &["rib", "iban", "bic", "virement"];
-const HEALTH_WORDS: &[&str] = &[
-    "arret maladie", "arret de travail", "conge maladie", "certificat medical", "certificats medicaux",
-    "visite medicale", "medecine du travail", "rqth", "inaptitude",
-    "accident de travail", "accident du travail", "dossier social",
-];
-const HR_WORDS: &[&str] = &[
-    "bulletin de paie", "bulletin paie", "bulletin de salaire", "fiche de paie", "fiche paie",
-    "salaire", "remuneration", "evaluation annuelle", "entretien professionnel",
-    "contrat de travail", "avenant", "sanction", "disciplinaire", "candidature",
-];
-/// Trop ambigu dans un contenu (puissance fiscale…) : cherché dans le chemin seulement.
-const HR_PATH_WORDS: &[&str] = &["cv"];
 const NIR_CONTEXT: &[&str] = &[
     "nir", "securite sociale", "secu", "numero ss", "n ss", "immatriculation sociale",
 ];
@@ -116,38 +193,102 @@ fn push(level: &mut SensitivityLevel, reasons: &mut Vec<String>, lvl: Sensitivit
     }
 }
 
+/// Niveau attaché à un motif enregistré.
+fn reason_level(reason: &str) -> SensitivityLevel {
+    match reason.split(':').next().unwrap_or_default() {
+        "nir" | "sante" | "justice" | "secret" => Restricted,
+        _ => Confidential,
+    }
+}
+
+/// Motif en toutes lettres, pour les exports. (L'interface traduit les siens.)
+pub fn reason_label(reason: &str) -> String {
+    let (code, term) = reason.split_once(':').unwrap_or((reason, ""));
+    let label = match code {
+        "nir" => "Numéro de sécurité sociale",
+        "iban" => "IBAN",
+        "coordonnees_bancaires" => "Coordonnées bancaires",
+        "bic_swift" => "BIC",
+        "sante" => "Santé ou social",
+        "justice" => "Justice",
+        "secret" => "Accès",
+        "identite" => "Pièce d'identité",
+        "banque" => "Banque",
+        "rh" => "Ressources humaines",
+        other => other,
+    };
+    if term.is_empty() { label.to_string() } else { format!("{label} : {term}") }
+}
+
+pub fn reason_labels(reasons: &str) -> String {
+    reasons.split(';').filter(|r| !r.is_empty()).map(reason_label).collect::<Vec<_>>().join(", ")
+}
+
 pub fn classify_text(relative_path: &str, content: Option<&str>) -> SensitivityAssessment {
     let mut level = SensitivityLevel::Internal;
     let mut reasons = Vec::new();
     let path_words = words(relative_path);
     let content = content.unwrap_or("");
     let content_words = words(content);
-    let found = |term: &str| {
-        contains_term(&path_words, term, Tolerance::Plural)
-            || contains_term(&content_words, term, Tolerance::Plural)
-    };
+    let in_path = |term: &str| contains_term(&path_words, term, Tolerance::Plural);
+    let in_content = |term: &str| contains_term(&content_words, term, Tolerance::Plural);
     if contains_nir(relative_path, &path_words) || contains_nir(content, &content_words) {
-        push(&mut level, &mut reasons, SensitivityLevel::Restricted, "nir");
-    }
-    for w in HEALTH_WORDS.iter().filter(|w| found(w)) {
-        push(&mut level, &mut reasons, SensitivityLevel::Restricted, &format!("{HEALTH_REASON_PREFIX}{w}"));
+        push(&mut level, &mut reasons, Restricted, "nir");
     }
     if contains_iban(relative_path) || contains_iban(content) {
-        push(&mut level, &mut reasons, SensitivityLevel::Confidential, "iban");
-        if BANKING_WORDS.iter().any(|w| found(w)) {
-            push(&mut level, &mut reasons, SensitivityLevel::Confidential, "coordonnees_bancaires");
+        push(&mut level, &mut reasons, Confidential, "iban");
+        if BANKING_WORDS.iter().any(|w| in_path(w) || in_content(w)) {
+            push(&mut level, &mut reasons, Confidential, "coordonnees_bancaires");
         }
     }
-    if found("bic") {
-        push(&mut level, &mut reasons, SensitivityLevel::Confidential, "bic_swift");
-    }
-    for w in HR_WORDS.iter().filter(|w| found(w)) {
-        push(&mut level, &mut reasons, SensitivityLevel::Confidential, &format!("rh:{w}"));
-    }
-    for w in HR_PATH_WORDS.iter().filter(|w| contains_term(&path_words, w, Tolerance::Plural)) {
-        push(&mut level, &mut reasons, SensitivityLevel::Confidential, &format!("rh:{w}"));
+    for family in FAMILIES {
+        let mut found = family.terms.iter().filter(|t| in_path(t) || (family.scope == Anywhere && in_content(t))).peekable();
+        if found.peek().is_none() || is_excluded(family, &path_words, &content_words) {
+            continue;
+        }
+        for term in found {
+            push(&mut level, &mut reasons, family.level, &format!("{}:{term}", family.code));
+        }
     }
     SensitivityAssessment { level, reasons }
+}
+
+fn is_excluded(family: &Family, path_words: &[String], content_words: &[String]) -> bool {
+    let present = |haystack: &[String], terms: &[&str]| terms.iter().any(|t| contains_term(haystack, t, Tolerance::Plural));
+    if family.code == "rh" && present(path_words, HR_CONTEXT) {
+        return false;
+    }
+    present(path_words, family.except) || (!family.except.is_empty() && family.scope == Anywhere && present(content_words, PUBLIC_CONTRACT_CONTENT))
+}
+
+/// Réévalue un fichier d'une analyse existante, sans relire le disque : son chemin
+/// est repris avec les règles actuelles. Ce qu'un contenu avait révélé est gardé,
+/// sauf les expressions que les règles actuelles écartent.
+pub fn reassess(relative_path: &str, previous: Option<&str>) -> SensitivityAssessment {
+    let mut result = classify_text(relative_path, None);
+    if !is_light_text(relative_path, 0) {
+        return result;
+    }
+    let path_words = words(relative_path);
+    for reason in previous.unwrap_or_default().split(';').filter(|r| !r.is_empty()) {
+        let current = match reason.split_once(':') {
+            // Sans IBAN, « bic » n'était qu'un mot (stylos, imposition…).
+            None if reason == "bic_swift" => continue,
+            None => reason.to_string(),
+            Some((code, term)) => {
+                let known = FAMILIES.iter().filter(|f| f.code == code).find_map(|f| {
+                    f.terms.iter().find(|t| words(t) == words(term)).map(|t| (f, t))
+                });
+                match known {
+                    Some((family, _)) if is_excluded(family, &path_words, &[]) => continue,
+                    Some((_, spelling)) => format!("{code}:{spelling}"),
+                    None => reason.to_string(),
+                }
+            }
+        };
+        push(&mut result.level, &mut result.reasons, reason_level(&current), &current);
+    }
+    result
 }
 pub fn is_light_text(relative_path: &str, size_bytes: u64) -> bool {
     if size_bytes > MAX_TEXT_BYTES { return false; }
@@ -194,6 +335,38 @@ mod tests {
         for c in ["255081416802538", "2 55 08 14 168 025 38", "Sécurité sociale : 2550814168025"] { assert_eq!(lvl("a.txt", Some(c)), SensitivityLevel::Restricted, "{c}"); }
         let corse = "1850720A33048"; assert!(!nir_key_is_valid(corse, "00"));
         let n: u64 = "1850719033048".parse().unwrap(); assert!(nir_key_is_valid("185072A033048", &format!("{:02}", 97 - n % 97)));
+    }
+    #[test] fn donnees_personnelles_dans_les_noms() {
+        for p in ["Social/Certificat MDPH.pdf", "Social/Dossier APA Durand.pdf", "Medical/Ordonnance Durand.pdf", "CCAS/RSA/liste.xlsx",
+                  "Enfance/PAI/Projet d'accueil individualisé Léa.pdf", "RH/Casier judiciaire.pdf", "Informatique/mots de passe.xlsx", "DSI/coffre.kdbx"] {
+            assert_eq!(lvl(p, None), SensitivityLevel::Restricted, "{p}");
+        }
+        for p in ["Compta/RIB Dupont.pdf", "Identite/passeport Durand.pdf", "Identite/carte_identite_Durand.pdf", "CNI Martin.jpg",
+                  "Avenant Dupont.pdf", "RH/Marché du travail/Avenant Dupont.pdf", "Recrutement/Candidature Durand.pdf"] {
+            assert_eq!(lvl(p, None), SensitivityLevel::Confidential, "{p}");
+        }
+    }
+    #[test] fn contextes_sans_donnee_personnelle() {
+        for p in ["Marches publics/Avenant n1 travaux voirie.pdf", "Marches publics/Lot 2/Candidature entreprise Dupont.pdf", "Fournitures/stylos bic.pdf",
+                  "Urbanisme/Sanction infraction PLU.pdf", "Juridique/Ordonnance 2015-899.pdf", "Textes/ordonnance n° 2015-899.pdf", "Informatique/cle RSA serveur.txt",
+                  "Informatique/Charte mots de passe.pdf", "Tourisme/Passeport loisirs 2026.pdf", "Communication/Carte identité visuelle.pdf", "Contributions/distribution.pdf"] {
+            assert_eq!(lvl(p, None), SensitivityLevel::Internal, "{p}");
+        }
+        assert_eq!(lvl("notes.txt", Some("commander des stylos bic")), SensitivityLevel::Internal);
+        assert_eq!(lvl("notes.txt", Some("avenant au marché public")), SensitivityLevel::Internal);
+        assert_eq!(lvl("lettre.txt", Some("Ma candidature dans votre entreprise")), SensitivityLevel::Confidential);
+    }
+    #[test] fn analyse_existante_reevaluee() {
+        // Chemin seul pour un PDF ; pour un texte, ce que le contenu avait révélé reste.
+        assert_eq!(reassess("Social/Certificat MDPH.pdf", None).reasons, ["sante:MDPH"]);
+        assert_eq!(reassess("Marchés/Avenant 1.pdf", Some("rh:avenant")).level, SensitivityLevel::Internal);
+        let kept = reassess("notes.txt", Some("nir;sante:arret maladie;bic_swift"));
+        assert_eq!((kept.level, kept.reasons), (SensitivityLevel::Restricted, vec!["nir".to_string(), "sante:arrêt maladie".to_string()]));
+        assert_eq!(reassess("Marchés/note.txt", Some("rh:avenant")).level, SensitivityLevel::Internal);
+    }
+    #[test] fn motifs_en_toutes_lettres() {
+        assert_eq!(reason_labels("nir;rh:avenant"), "Numéro de sécurité sociale, Ressources humaines : avenant");
+        for f in FAMILIES { for t in f.terms { assert!(!t.contains([';', ':'])); assert_eq!(reason_level(&format!("{}:{t}", f.code)), f.level, "{t}"); } }
     }
     #[test] fn iban_controle() {
         for c in ["FR76 3000 6000 0112 3456 7890 189 SARL", "DE89370400440532013000;x"] { assert!(contains_iban(c), "{c}"); }

@@ -48,7 +48,22 @@ function UnreadableNotice({ sessionId, count }: { sessionId: number; count: numb
   );
 }
 
-export default function Overview({ session, data, busy, onOpen, onDiagnose, onProject }: ViewProps & { onOpen: (view: View) => void; onDiagnose: () => void; onProject: () => void }) {
+/** Analyse arrêtée avant la fin : ses résultats restent lisibles, mais partiels. */
+function PartialNotice({ status, busy, onRescan }: { status: "interrupted" | "cancelled" | "failed"; busy: boolean; onRescan: () => void }) {
+  const { t } = useTranslation();
+  return (
+    <section data-pdf-root className="flex flex-wrap items-center gap-4 rounded-lg border border-manila bg-manila/20 p-5">
+      <Icon name="alert" className="h-6 w-6" />
+      <div className="min-w-0 flex-1">
+        <h2 className="font-semibold">{t(`partial.${status}`)}</h2>
+        <p>{t("partial.body")}</p>
+      </div>
+      <Button onClick={onRescan} disabled={busy}>{t("partial.rescan")}</Button>
+    </section>
+  );
+}
+
+export default function Overview({ session, data, busy, onOpen, onDiagnose, onProject, onRescan }: ViewProps & { onOpen: (view: View) => void; onDiagnose: () => void; onProject: () => void; onRescan: () => void }) {
   const { t } = useTranslation();
   const { structure, issues, sensitive, org, projection } = data;
   const folders = structure ? structure.deep_trees.length + structure.fourre_tout_folders.length : 0;
@@ -86,6 +101,7 @@ export default function Overview({ session, data, busy, onOpen, onDiagnose, onPr
 
   return (
     <div className="space-y-5">
+      {session.status === "interrupted" || session.status === "cancelled" || session.status === "failed" ? <PartialNotice status={session.status} busy={busy} onRescan={onRescan} /> : null}
       {session.unreadable_count ? <UnreadableNotice key={session.id} sessionId={session.id} count={session.unreadable_count} /> : null}
       <Panel>
         <Figures items={[
@@ -93,7 +109,7 @@ export default function Overview({ session, data, busy, onOpen, onDiagnose, onPr
           { label: t("fields.folders"), value: structure ? formatNumber(Math.max(0, structure.total_dirs - 1)) : "…" },
           { label: t("fields.volume"), value: formatBytes(session.scanned_size_bytes) },
           { label: t("fields.date"), value: formatDate(session.created_at) },
-          { label: t("gaps.unread"), value: session.unreadable_count === null ? "—" : formatNumber(session.unreadable_count), note: session.unreadable_count === null ? t("gaps.unknown") : session.skipped_count ? t("gaps.skipped", { count: session.skipped_count, items: formatNumber(session.skipped_count) }) : undefined, help: t("gaps.skippedHelp"), alert: Boolean(session.unreadable_count) },
+          { label: t("gaps.unread"), value: session.unreadable_count === null ? "—" : formatNumber(session.unreadable_count), note: session.unreadable_count === null ? t(session.status === "interrupted" ? "gaps.unknownInterrupted" : "gaps.unknown") : session.skipped_count ? t("gaps.skipped", { count: session.skipped_count, items: formatNumber(session.skipped_count) }) : undefined, help: t("gaps.skippedHelp"), alert: Boolean(session.unreadable_count) },
           { label: t("fields.status"), value: <StatusBadge status={session.status} /> },
         ]} />
       </Panel>

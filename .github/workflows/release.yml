@@ -63,13 +63,16 @@ jobs:
           tagName: v__VERSION__
           releaseName: "NexusMigration v__VERSION__"
           releaseBody: |
-            Corrige la page blanche de la v2.6.0.
+            Repère mieux les données sensibles et n'efface plus une analyse interrompue.
 
-            - L'interface s'affiche de nouveau avec les versions récentes de WebView2.
-            - La barre des tâches porte l'icône de l'application.
-            - En cas d'erreur d'affichage, un message et un bouton « Recharger » remplacent la page blanche.
+            - Les dossiers sociaux et de santé (MDPH, APA, RSA, ordonnances…) vont dans « À arbitrer », sans destination.
+            - Les RIB, pièces d'identité et fichiers de mots de passe sont signalés.
+            - Moins de fausses alertes sur les marchés publics et l'urbanisme.
+            - Une analyse interrompue garde ce qui a été lu ; une seconde ouverture ne l'efface plus.
+            - Un message s'affiche si la base ne peut pas être ouverte.
+            - Motifs en toutes lettres et notes de version en français.
 
-            **Si vous avez installé la v2.6.0, installez cette version à la main : la page blanche empêche la mise à jour automatique.**
+            **Relancez le diagnostic et le plan de vos analyses : ceux des anciennes règles sont retirés.**
 
             Depuis la v2.0.0, lancez l'installateur `.exe` ci-dessous par-dessus la version installée, sans désinstaller. Depuis la v2.1.1, la mise à jour est automatique.
           releaseDraft: false

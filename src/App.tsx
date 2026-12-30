@@ -401,7 +401,7 @@ function App() {
               </div>
             ) : null}
             <button type="button" onClick={() => void searchUpdate(false)} disabled={updateState !== "idle"} className="flex w-full items-center gap-3 rounded-md px-3 py-1.5 text-left text-white/85 hover:bg-binder-soft hover:text-white disabled:opacity-60"><Icon name="refresh" />{updateState === "checking" ? t("update.checking") : t("update.check")}</button>
-            <button type="button" onClick={() => void invoke<string>("get_release_notes").then(setNotes).catch(fail)} className="flex w-full items-center gap-3 rounded-md px-3 py-1.5 text-left text-white/85 hover:bg-binder-soft hover:text-white"><Icon name="help" />{t("notes.open")}</button>
+            <button type="button" onClick={() => void invoke<string>("get_release_notes", { lang: i18n.language }).then(setNotes).catch(fail)} className="flex w-full items-center gap-3 rounded-md px-3 py-1.5 text-left text-white/85 hover:bg-binder-soft hover:text-white"><Icon name="help" />{t("notes.open")}</button>
             <div className="flex items-center justify-between px-3 text-xs text-white/70">
               <span>{version ? `Version ${version}` : ""}</span>
               <span className="flex gap-1" role="group" aria-label={t("nav.language")}>
@@ -435,7 +435,7 @@ function App() {
               {sessions === null ? <Loading /> : null}
               {shown === "new" ? <NewAnalysis path={path} onPathChange={setPath} onBrowse={() => void browse()} onScan={startScan} onPrescan={startPrescan} task={task} prescan={prescan} /> : null}
               {shown === "list" && sessions ? <Analyses sessions={sessions} selectedId={selectedId} busy={busy} onOpen={(id) => { if (id !== selectedId) select(id); setView("overview"); }} onDelete={setToDelete} onNew={() => setView("new")} /> : null}
-              {props && shown === "overview" ? <Overview {...props} onOpen={setView} onDiagnose={startDiagnostic} onProject={startProjection} /> : null}
+              {props && shown === "overview" ? <Overview {...props} onOpen={setView} onDiagnose={startDiagnostic} onProject={startProjection} onRescan={() => { setView("new"); startScan(props.session.source_path); }} /> : null}
               {props && shown === "structure" ? <Structure {...props} /> : null}
               {props && shown === "names" ? <Names {...props} onExport={exportCsv("export_audit_csv", "noms-et-chemins")} /> : null}
               {props && shown === "sensitive" ? <Sensitive {...props} /> : null}

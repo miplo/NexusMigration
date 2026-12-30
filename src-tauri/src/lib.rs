@@ -27,9 +27,9 @@ use db::{
 use sharepoint_audit::{AuditConfig, ComplianceStatus};
 use smb_scanner::{ScanOptions, ScanProgress, ScannedItem, SmbScanner};
 
-/// Notes de version embarquées au build (v1.2.0) : lues depuis le `README.md`
-/// à la racine du projet et exposées au frontend par `get_release_notes`.
-const RELEASE_NOTES: &str = include_str!("../../README.md");
+/// Journal des versions, embarqué à la compilation. Le README est en anglais.
+const RELEASE_NOTES_EN: &str = include_str!("../../README.md");
+const RELEASE_NOTES_FR: &str = include_str!("../../NOTES-DE-VERSION.md");
 
 /// Nom du fichier SQLite créé dans `app_data_dir()`.
 const DB_FILE_NAME: &str = "nexus_migrate.db";
@@ -273,8 +273,8 @@ fn propose_names(conn: &Connection, session_id: i64) -> Result<(), String> {
     tx.commit().map_err(|e| e.to_string())
 }
 
-/// Reprend, sans relire le disque, les contrôles d'une analyse faite avant la
-/// v2.6 : un dossier mal nommé y comptait une fois par fichier contenu.
+/// Reprend, sans relire le disque, les contrôles d'une analyse faite avec
+/// d'anciennes règles, ou interrompue avant la fin : noms et sensibilité.
 fn ensure_audit_current(conn: &Connection, session_id: i64) -> Result<(), String> {
     let failed = |e: db::DbError| format!("Mise à niveau de l'analyse {session_id} impossible : {e}");
     if db::audit_version(conn, session_id).map_err(failed)? >= db::AUDIT_VERSION {
@@ -283,8 +283,10 @@ fn ensure_audit_current(conn: &Connection, session_id: i64) -> Result<(), String
     let config = AuditConfig::default();
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     let items = db::reset_audit(&tx, session_id).map_err(failed)?;
-    for (id, path, size) in items {
-        audit_item(&tx, &config, session_id, id, &path, size)?;
+    for item in items {
+        let found = dlp_scanner::reassess(&item.relative_path, item.sensitivity_reasons.as_deref());
+        db::update_file_sensitivity(&tx, item.id, found.level, &found.reasons).map_err(failed)?;
+        audit_item(&tx, &config, session_id, item.id, &item.relative_path, item.size)?;
     }
     tx.commit().map_err(|e| e.to_string())?;
     propose_names(conn, session_id)
@@ -307,15 +309,22 @@ fn flush_batch(
     audit_config: &AuditConfig,
     batch: &[ScannedItem],
 ) -> Result<BatchOutcome, String> {
+    // Contenus lus avant de réserver la base : un réseau lent ne doit pas figer
+    // l'affichage des autres analyses.
+    let assessments: Vec<_> = batch
+        .iter()
+        .map(|item| {
+            if item.is_dir {
+                (dlp_scanner::classify_text(&item.relative_path, None), false)
+            } else {
+                dlp_scanner::classify_file(&item.path, &item.relative_path, item.size_bytes)
+            }
+        })
+        .collect();
     let conn = db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
     let tx = conn.unchecked_transaction().map_err(|e| format!("Échec démarrage transaction : {e}"))?;
     let mut outcome = BatchOutcome::default();
-    for item in batch {
-        let (dlp, content_unreadable) = if item.is_dir {
-            (dlp_scanner::classify_text(&item.relative_path, None), false)
-        } else {
-            dlp_scanner::classify_file(&item.path, &item.relative_path, item.size_bytes)
-        };
+    for (item, (dlp, content_unreadable)) in batch.iter().zip(assessments) {
         if content_unreadable {
             outcome.unreadable.push(db::UnreadableItem { relative_path: item.relative_path.clone(), reason: "content".to_string() });
         }
@@ -377,7 +386,21 @@ async fn start_scan(
             .map_err(|e| format!("Échec statut scanning (session {id}) : {e}"))?;
         id
     };
+    let emit = |payload: ScanProgressPayload| {
+        let _ = window.emit(SCAN_PROGRESS_EVENT, payload);
+    };
+    scan_into_session(&state.db, session_id, source_path, cancel, emit).await?;
+    Ok(session_id)
+}
 
+/// Parcourt le dossier et enregistre ce qu'il contient, jusqu'au statut final.
+async fn scan_into_session(
+    db: &Mutex<Connection>,
+    session_id: i64,
+    source_path: String,
+    cancel: Arc<AtomicBool>,
+    emit: impl Fn(ScanProgressPayload),
+) -> Result<(), String> {
     let scanner = SmbScanner::new(ScanOptions::default());
     let audit_config = AuditConfig::default();
     let (item_tx, mut item_rx) = mpsc::channel::<ScannedItem>(BATCH_SIZE);
@@ -461,7 +484,7 @@ async fn start_scan(
             ScanEvent::Item(item) => {
                 batch.push(item);
                 if batch.len() >= BATCH_SIZE {
-                    match flush_batch(&state.db, session_id, &audit_config, &batch) {
+                    match flush_batch(db, session_id, &audit_config, &batch) {
                         Ok(done) => {
                             issues_found += done.issues;
                             sensitive_found += done.sensitive;
@@ -479,15 +502,18 @@ async fn start_scan(
             ScanEvent::Progress(mut payload) => {
                 payload.issues_found = issues_found;
                 payload.sensitive_files_found = sensitive_found;
-                let _ = window.emit(SCAN_PROGRESS_EVENT, payload);
+                emit(payload);
             }
         }
     }
+    // Referme la file avant d'attendre le parcours : après un échec
+    // d'enregistrement, il resterait sinon bloqué sur une file pleine.
+    drop(event_rx);
     drop(relay);
 
     // Flush final du lot restant (sauf si le scan a déjà échoué en base).
     if outcome.is_ok() && !batch.is_empty() {
-        match flush_batch(&state.db, session_id, &audit_config, &batch) {
+        match flush_batch(db, session_id, &audit_config, &batch) {
             Ok(done) => {
                 issues_found += done.issues;
                 sensitive_found += done.sensitive;
@@ -521,7 +547,7 @@ async fn start_scan(
         Ok(()) => SessionStatus::Audited,
     };
 
-    if let Ok(conn) = state.db.lock() {
+    if let Ok(conn) = db.lock() {
         // Compteurs réels de fin de scan : l'historique n'affiche plus 0 / 0 B.
         if let Some(stats) = &scan_stats {
             let _ = db::update_session_totals(
@@ -552,8 +578,7 @@ async fn start_scan(
         let _ = db::update_session_status(&conn, session_id, final_status);
     }
 
-    let _ = window.emit(
-        SCAN_PROGRESS_EVENT,
+    emit(
         ScanProgressPayload {
             session_id,
             current_path: source_path.clone(),
@@ -567,11 +592,7 @@ async fn start_scan(
         },
     );
 
-    // Le verrou d'opération est relâché par la garde RAII en sortie de fonction.
-    match outcome {
-        Ok(()) => Ok(session_id),
-        Err(e) => Err(e),
-    }
+    outcome
 }
 
 /// Annule le scan en cours : passe le drapeau partagé `AtomicBool` à `true`.
@@ -759,8 +780,8 @@ fn sanitize_pdf_file_name(file_name: &str) -> String {
 /// `README.md` embarqué au build (`include_str!`) : la modale « ? » du
 /// frontend les affiche telles quelles.
 #[tauri::command]
-fn get_release_notes() -> String {
-    RELEASE_NOTES.to_string()
+fn get_release_notes(lang: String) -> &'static str {
+    if lang.starts_with("en") { RELEASE_NOTES_EN } else { RELEASE_NOTES_FR }
 }
 
 /// Rapport de récupération au démarrage (v1.2.0, résilience) : nombre et
@@ -879,7 +900,7 @@ fn get_latest_prescan(state: State<'_, AppState>) -> Result<Option<LatestPrescan
 
 /// Structure des dossiers d'une analyse, tirée de son propre inventaire : elle
 /// ne dépend d'aucune autre analyse ni de l'accès au partage.
-#[tauri::command]
+#[tauri::command(async)]
 fn get_session_structure(
     session_id: String,
     state: State<'_, AppState>,
@@ -926,14 +947,15 @@ fn open_report(path: String, app: tauri::AppHandle) -> Result<(), String> {
 /// Erreur si `session_id` n'est pas un entier valide, si le verrou DB est
 /// empoisonné ou si la requête échoue.
 /// Liste les fichiers sensibles (DLP) d'une session.
-#[tauri::command]
+#[tauri::command(async)]
 fn list_sensitive_files(session_id: String, state: State<'_, AppState>) -> Result<Vec<ScannedFile>, String> {
     let id: i64 = session_id.parse().map_err(|_| format!("session_id invalide : {session_id:?}"))?;
     let conn = state.db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+    ensure_audit_current(&conn, id)?;
     db::list_sensitive_files(&conn, id).map_err(|e| format!("Échec fichiers sensibles (session {id}) : {e}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_audit_issues(
     session_id: String,
     state: State<'_, AppState>,
@@ -956,7 +978,7 @@ fn list_unreadable_items(session_id: String, state: State<'_, AppState>) -> Resu
 }
 
 /// Fichiers du plan relevant d'une catégorie (`arbitrate`, `classify`…).
-#[tauri::command]
+#[tauri::command(async)]
 fn list_plan_files(session_id: String, action: String, state: State<'_, AppState>) -> Result<Vec<db::TargetMigrationRow>, String> {
     let id: i64 = session_id.parse().map_err(|_| format!("session_id invalide : {session_id:?}"))?;
     if projector::ProjectionAction::parse(&action).is_none() {
@@ -967,7 +989,7 @@ fn list_plan_files(session_id: String, action: String, state: State<'_, AppState
 }
 
 /// Exporte les anomalies de noms et les noms proposés (CSV pour Excel).
-#[tauri::command]
+#[tauri::command(async)]
 fn export_audit_csv(
     session_id: String,
     output_path: String,
@@ -1070,6 +1092,7 @@ async fn run_target_projection(
         // Phase 1 : lecture des données sous verrou DB bref.
         let input = {
             let conn = db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
+            ensure_audit_current(&conn, sid)?;
             projector::load_projection_input(&conn, sid)?
         };
 
@@ -1188,7 +1211,7 @@ fn get_projection_summary(
 }
 
 /// V1.2.1 : exporte le plan de migration cible en CSV (BOM UTF-8).
-#[tauri::command]
+#[tauri::command(async)]
 fn export_target_migration_csv(session_id: String, output_path: String, state: State<'_, AppState>) -> Result<usize, String> {
     let id: i64 = session_id.parse().map_err(|_| format!("session_id invalide : {session_id:?}"))?;
     if output_path.trim().is_empty() {
@@ -1254,7 +1277,7 @@ async fn analyze_organization(
         let sid: i64 = session_id.parse().map_err(|_| format!("session_id invalide : {session_id:?}"))?;
         let input = {
             let conn = db.lock().map_err(|e| format!("Verrou DB empoisonné : {e}"))?;
-            crate::org_analyzer::load_org_input(&conn, sid)
+            ensure_audit_current(&conn, sid).and_then(|()| crate::org_analyzer::load_org_input(&conn, sid))
         };
         let result = match input {
             Ok(input) => crate::org_analyzer::analyze_org_input(&input, sid, &progress_tx),
@@ -1347,9 +1370,55 @@ fn show_taskbar_icon(window: &tauri::WebviewWindow) {
     }
 }
 
+fn open_database(app: &tauri::AppHandle) -> Result<Connection, String> {
+    let dir = app.path().app_data_dir().map_err(|e| format!("Dossier de données introuvable : {e}"))?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Création du dossier {} impossible : {e}", dir.display()))?;
+    let path = dir.join(DB_FILE_NAME);
+    secure_db::open(&path).map_err(|e| format!("{e}\n\nFichier concerné : {}", path.display()))
+}
+
+/// Explique pourquoi l'application ne peut pas démarrer, puis la ferme. Sans
+/// base, aucune page ne fonctionnerait.
+fn stop_with_message(app: &tauri::AppHandle, reason: &str) -> ! {
+    for window in app.webview_windows().values() {
+        let _ = window.hide();
+    }
+    let text = format!(
+        "NexusMigration ne peut pas ouvrir la base de vos analyses. Elle n'a pas été modifiée.\n\n{reason}\n\n\
+         Redémarrez l'ordinateur, puis rouvrez l'application. Si ce message revient, déplacez le fichier indiqué \
+         dans un autre dossier : l'application en créera un nouveau, sans vos analyses précédentes."
+    );
+    eprintln!("[NexusMigration] {text}");
+    #[cfg(windows)]
+    {
+        // Dans un autre fil : la boîte de dialogue ne doit pas laisser la page
+        // appeler des commandes qui n'ont pas de base.
+        let _ = std::thread::spawn(move || {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND};
+            let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+            let (text, title) = (wide(&text), wide("NexusMigration"));
+            // SAFETY : deux chaînes terminées par zéro, valides pendant l'appel.
+            unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR | MB_SETFOREGROUND) }
+        })
+        .join();
+    }
+    std::process::exit(1)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // En premier : une seconde ouverture s'arrête là, avant de toucher à la base,
+    // et ramène la fenêtre existante au premier plan.
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        for window in app.webview_windows().values() {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    }));
+    builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         // V2.0.0 — mise à jour automatique signée (plugin updater, canal
@@ -1358,33 +1427,15 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .setup(|app| {
-            let app_data_dir = app.path().app_data_dir()?;
-            std::fs::create_dir_all(&app_data_dir)?;
-            let db_path = app_data_dir.join(DB_FILE_NAME);
-            let mut conn = secure_db::open(&db_path)?;
-            // Résilience v1.2.0 : purge transactionnelle des sessions
-            // interrompues (coupure réseau, fermeture brutale, plantage)
-            // avant tout usage de la base. Un échec de récupération est
-            // journalisé mais ne bloque pas le démarrage.
-            let recovered_session_ids =
-                match db::recover_interrupted_sessions(&mut conn) {
-                    Ok(ids) => {
-                        if !ids.is_empty() {
-                            eprintln!(
-                                "[NexusMigration] Récupération v1.2.0 : {} session(s) interrompue(s) \
-                                 nettoyée(s) au démarrage : {ids:?}",
-                                ids.len()
-                            );
-                        }
-                        ids
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "[NexusMigration] Échec de la récupération des sessions interrompues : {e}"
-                        );
-                        Vec::new()
-                    }
-                };
+            let mut conn = match open_database(app.handle()) {
+                Ok(conn) => conn,
+                Err(reason) => stop_with_message(app.handle(), &reason),
+            };
+            // Un échec ici n'empêche pas d'utiliser l'application.
+            let recovered_session_ids = db::recover_interrupted_sessions(&mut conn).unwrap_or_else(|e| {
+                eprintln!("[NexusMigration] Reprise des analyses interrompues impossible : {e}");
+                Vec::new()
+            });
             app.manage(AppState::new(conn, recovered_session_ids));
             #[cfg(windows)]
             for window in app.webview_windows().values() {
@@ -1532,6 +1583,52 @@ mod tests {
             let seen: Vec<_> = issues.iter().map(|i| (i.relative_path.as_str(), i.suggested_fix.as_deref().unwrap())).collect();
             assert_eq!(seen, [("Projet: A", "Projet_ A"), ("Projet: A/fin .txt ", "Projet_ A/fin .txt")]);
         }
+    }
+
+    /// Fichier plein, base supprimée… : l'analyse échoue, elle ne se bloque pas.
+    #[test]
+    fn echec_d_enregistrement_sans_blocage() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..1500 {
+            std::fs::write(dir.path().join(format!("f{i}.pdf")), b"x").unwrap();
+        }
+        let source = dir.path().to_str().unwrap().to_string();
+        let conn = db::init_db(":memory:").unwrap();
+        let sid = db::create_session(&conn, "s", &source).unwrap();
+        conn.execute_batch("CREATE TRIGGER plein BEFORE INSERT ON scanned_files WHEN (SELECT count(*) FROM scanned_files) >= 150 BEGIN SELECT RAISE(ABORT, 'disque plein'); END;").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let db = Mutex::new(conn);
+            let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
+            let result = runtime.block_on(scan_into_session(&db, sid, source, Arc::new(AtomicBool::new(false)), |_| {}));
+            let status = db::get_session(&db.lock().unwrap(), sid).unwrap().unwrap().status;
+            let _ = tx.send((result, status));
+        });
+        let (result, status) = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("analyse bloquée");
+        assert!(result.unwrap_err().contains("disque plein"));
+        assert_eq!(status, SessionStatus::Failed);
+    }
+
+    #[test]
+    fn sensibilite_reevaluee_et_interruption_completee() {
+        let mut conn = db::init_db(":memory:").unwrap();
+        let sid = db::create_session(&conn, "s", "/disparu").unwrap();
+        db::update_session_status(&conn, sid, SessionStatus::Scanning).unwrap();
+        for (path, level, reasons) in [("Social/Certificat MDPH.pdf", "internal", None), ("Marchés/Avenant 1 .pdf ", "confidential", Some("rh:avenant"))] {
+            conn.execute(
+                "INSERT INTO scanned_files (session_id, relative_path, name, size_bytes, created_at, modified_at, attributes, sensitivity_level, sensitivity_reasons) VALUES (?1, ?2, 'n', 5, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', 0, ?3, ?4)",
+                rusqlite::params![sid, path, level, reasons],
+            )
+            .unwrap();
+        }
+        assert_eq!(db::recover_interrupted_sessions(&mut conn).unwrap(), [sid]);
+        ensure_audit_current(&conn, sid).unwrap();
+        let sensitive: Vec<_> = db::list_sensitive_files(&conn, sid).unwrap().into_iter().map(|f| f.relative_path).collect();
+        assert_eq!(sensitive, ["Social/Certificat MDPH.pdf"]);
+        assert_eq!(db::get_audit_issues_by_session(&conn, sid).unwrap()[0].suggested_fix.as_deref(), Some("Marchés/Avenant 1 .pdf"));
+        projector::project_session_to_target(&conn, &sid.to_string()).unwrap();
+        let plan = db::get_target_migration_rows(&conn, sid, Some("arbitrate")).unwrap();
+        assert_eq!((plan.len(), plan[0].projected_site.as_deref()), (1, None));
     }
 
     /// Le moteur lit et propose ; seuls ses exports et sa base sont écrits.

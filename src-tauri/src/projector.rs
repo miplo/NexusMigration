@@ -580,7 +580,7 @@ fn explain(row: &db::TargetMigrationRow, action: Option<ProjectionAction>) -> St
     let data = row.projection_reason.as_deref().unwrap_or_default();
     let mut text = match action {
         Some(ProjectionAction::Migrate) => format!("Règle {data}"),
-        Some(ProjectionAction::Arbitrate) => format!("Destination à choisir ; repéré par {}", data.replace(';', ", ")),
+        Some(ProjectionAction::Arbitrate) => format!("Destination à choisir ; repéré par {}", crate::dlp_scanner::reason_labels(data)),
         Some(ProjectionAction::Classify) => "Aucune règle ne correspond".to_string(),
         Some(ProjectionAction::Examine) => format!("Dernière modification le {data} ; vérifier la durée de conservation"),
         Some(ProjectionAction::Duplicate) => format!("Copie identique de {data}"),
@@ -810,7 +810,7 @@ mod tests {
         project(&conn, sid);
         let csv = build_target_migration_csv(&db::get_target_migration_rows(&conn, sid, None).unwrap());
         let lines: Vec<&str> = csv.trim_start_matches('\u{FEFF}').lines().collect();
-        assert_eq!(lines[1], "CIAS/x.pdf;À arbitrer;;;;Restreint;\"Destination à choisir ; repéré par nir, sante:rqth\"");
+        assert_eq!(lines[1], "CIAS/x.pdf;À arbitrer;;;;Restreint;\"Destination à choisir ; repéré par Numéro de sécurité sociale, Santé ou social : rqth\"");
         assert!(lines[2].starts_with("\"Urbanisme/plan; v2.pdf\";Migrer;SITE-URBANISME;Documents;"));
         // Liste d'une seule catégorie, pour l'interface.
         assert_eq!(db::get_target_migration_rows(&conn, sid, Some("arbitrate")).unwrap().len(), 1);
